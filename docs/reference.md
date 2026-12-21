@@ -10,6 +10,7 @@
 | `agentcfg status` | Shows the last synced commit, warnings, and local edits |
 | `agentcfg doctor` | Finds problems with git, background sync, and each harness |
 | `agentcfg install-service` | Turns on background sync, or updates it after you change `interval` |
+| `agentcfg update` | Updates agentcfg itself to the newest release |
 
 Run `agentcfg init --help` to see the options of `init`.
 
@@ -87,6 +88,38 @@ agentcfg stores its own files in these places:
 - **Local edits to synced keys in a settings file.** The next sync resets them. `agentcfg status` lists the keys, but there is no copy of the old value.
 - **Things that you remove from the config repo.** agentcfg removes them from each machine if it wrote them.
 - **A commit with a mistake.** agentcfg doesn't apply it and keeps the last commit that worked.
+
+## Update agentcfg
+
+agentcfg never updates itself in the background. To update it:
+
+1. Check whether a newer version is available:
+
+   ```sh
+   agentcfg update --check
+   ```
+
+   ```
+   agentcfg 0.1.3 is available. You have 0.1.2. Run `agentcfg update` to install it.
+   ```
+
+2. Install it:
+
+   ```sh
+   agentcfg update
+   ```
+
+   ```
+   Updated agentcfg from 0.1.2 to 0.1.3
+   ```
+
+The command needs `curl`. It checks the download before it replaces the program, and background sync uses the new version from the next sync on.
+
+agentcfg 0.1.1 and older don't have this command. To update them, run the install command from [Get started](get-started.md) again. If you installed agentcfg with cargo, update it with cargo:
+
+```sh
+cargo install --git https://github.com/JuanDelPueblo/agentcfg --force
+```
 
 ## Remove agentcfg
 

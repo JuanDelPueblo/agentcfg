@@ -11,11 +11,12 @@ agentcfg is a small Rust program that systemd starts every few minutes. It does 
 5. `src/apply.rs` compares the plan with the disk and with the record of the last sync (`State`). It then writes the differences.
 6. `src/doc.rs` edits single keys in JSON and TOML files and keeps the comments and the order of the other keys.
 
-Three more files support the commands:
+Four more files support the commands:
 
 - `src/preview.rs` describes the changes for a person: the summary that `agentcfg init` shows, and the details that `agentcfg diff` shows. The plan labels each path with its agent and purpose (`Label`), and the preview uses these labels to group the changes.
 - `src/service.rs` installs the systemd timer.
 - `src/doctor.rs` runs the checks of `agentcfg doctor`.
+- `src/update.rs` replaces the program with the newest release. It downloads with `curl`, like `install.sh`, so agentcfg needs no library for HTTPS.
 
 If the newest commit can't be fetched or used, the sync goes on with the last good commit. This still undoes local edits, but the command reports the error and exits with a failure, so the problem shows up in systemd.
 
@@ -52,7 +53,7 @@ cargo test
 shellcheck install.sh tests/*.sh examples/config-repo/common/hooks/*.sh
 ```
 
-`tests/sync.rs` runs the real program against a temporary home folder and a local git repo.
+`tests/sync.rs` runs the real program against a temporary home folder and a local git repo. `tests/update.rs` updates a copy of the program, with a fake `curl` that serves releases from a folder.
 
 To check the result with the real harnesses, install `claude`, `codex`, `opencode` (version 2), and `agy`, and then run:
 
