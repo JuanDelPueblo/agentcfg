@@ -12,6 +12,14 @@ struct Machine {
     dir: TempDir,
 }
 
+/// These would move files out of the temporary home. agentcfg ignores them when they are empty.
+const HOME_VARIABLES: [&str; 4] = [
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "OPENCODE_CONFIG_DIR",
+    "XDG_CONFIG_HOME",
+];
+
 const MCP: &str = r#"{"mcpServers": {
   "docs": {"url": "https://docs.example/mcp", "headers": {"Authorization": "Bearer ${DOCS_TOKEN}"}},
   "local": {"command": "srv", "args": ["--x"], "env": {"MODE": "${MODE:-fast}"}}
@@ -115,9 +123,7 @@ impl Machine {
         Command::new(env!("CARGO_BIN_EXE_agentcfg"))
             .args(args)
             .env("HOME", self.home())
-            .env_remove("CLAUDE_CONFIG_DIR")
-            .env_remove("CODEX_HOME")
-            .env_remove("XDG_CONFIG_HOME")
+            .envs(HOME_VARIABLES.map(|name| (name, "")))
             .output()
             .unwrap()
     }
@@ -271,6 +277,7 @@ fn init_in_terminal(m: &Machine, answers: &str) -> String {
         .env("HOME", m.home())
         .env("TERM", "xterm")
         .env_remove("NO_COLOR")
+        .envs(HOME_VARIABLES.map(|name| (name, "")))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
