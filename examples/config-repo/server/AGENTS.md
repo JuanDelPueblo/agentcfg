@@ -1,1 +1,1 @@
-This machine is a headless server. Do not open a browser or a GUI program.
+This machine is a server without a screen. Do not open a browser or any other graphical program.

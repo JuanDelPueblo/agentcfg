@@ -23,24 +23,24 @@ pub const ALL_HARNESSES: [Harness; 4] = [
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// Git URL of the config repo.
+    /// The git URL of the config repo.
     pub remote: String,
-    /// Branch to follow. The remote's default branch when unset.
+    /// The branch to follow. When this is unset, agentcfg follows the default branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
-    /// Folder of the config repo layered on top of `common/`.
+    /// The folder of the config repo that is layered on top of `common/`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
-    /// Time between polls, as a systemd time span.
+    /// The time between syncs, written as a systemd time span such as `5min`.
     #[serde(default = "default_interval")]
     pub interval: String,
-    /// Private key for the git remote, such as a read-only deploy key.
+    /// The private key for the git remote, such as a read-only deploy key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_key: Option<String>,
-    /// Refuse commits that `git verify-commit` does not accept.
+    /// Refuses commits that `git verify-commit` does not accept.
     #[serde(default)]
     pub require_signed: bool,
-    /// SSH allowed-signers file for `require_signed`.
+    /// The SSH allowed-signers file that `require_signed` checks against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_signers: Option<String>,
     #[serde(default = "default_harnesses")]
@@ -104,9 +104,12 @@ pub struct Paths {
 
 impl Paths {
     pub fn from_env() -> Result<Self> {
-        let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
+        let home = PathBuf::from(
+            std::env::var_os("HOME")
+                .context("Couldn't find your home directory. Set HOME and try again.")?,
+        );
         if !home.is_absolute() {
-            bail!("HOME is not an absolute path");
+            bail!("Couldn't use HOME. Set it to a full path and try again.");
         }
         Ok(Paths { home })
     }
@@ -144,7 +147,7 @@ impl Paths {
             None => PathBuf::from(path),
         };
         if !expanded.is_absolute() {
-            bail!("path must start with / or ~/: {path}");
+            bail!("Couldn't use the path {path}. Start it with / or ~/.");
         }
         Ok(expanded)
     }
@@ -164,32 +167,40 @@ impl Config {
         let text = match std::fs::read_to_string(&file) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                bail!("not set up yet: run `agentcfg init <git-url>`")
+                bail!("This machine isn't set up yet. Run `agentcfg init <git-url>`.")
             }
             Err(e) => return Err(e).with_context(|| paths.show(&file)),
         };
-        let config: Config =
-            toml_edit::de::from_str(&text).with_context(|| format!("in {}", paths.show(&file)))?;
+        let config: Config = toml_edit::de::from_str(&text)
+            .with_context(|| format!("Couldn't read the settings in {}", paths.show(&file)))?;
         config.validate(paths)?;
         Ok(config)
     }
 
     pub fn validate(&self, paths: &Paths) -> Result<()> {
         if self.remote.is_empty() || self.remote.starts_with('-') {
-            bail!("`remote` is not a git URL: {:?}", self.remote);
+            bail!(
+                "Couldn't use {:?} as the config repo. Set `remote` to a git URL.",
+                self.remote
+            );
         }
         if let Some(branch) = &self.branch
             && (branch.is_empty() || branch.starts_with('-') || branch.contains(':'))
         {
-            bail!("`branch` is not a branch name: {branch:?}");
+            bail!("Couldn't use {branch:?} as the branch. Set `branch` to a branch name.");
         }
         if let Some(profile) = &self.profile
             && (profile.is_empty() || profile.starts_with('.') || profile.contains('/'))
         {
-            bail!("`profile` must be a folder name: {profile:?}");
+            bail!(
+                "Couldn't use {profile:?} as the profile. Set `profile` to a folder name in the config repo."
+            );
         }
         if self.interval.is_empty() || self.interval.contains(['\n', '%']) {
-            bail!("`interval` is not a time span: {:?}", self.interval);
+            bail!(
+                "Couldn't use {:?} as the interval. Set `interval` to a time such as 5min.",
+                self.interval
+            );
         }
         for home in self.homes.claude.iter().chain(&self.homes.codex) {
             paths.expand(home)?;

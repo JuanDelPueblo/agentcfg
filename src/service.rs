@@ -1,4 +1,4 @@
-//! The systemd user timer that polls.
+//! Installs and queries the systemd user timer that runs `agentcfg sync` regularly.
 
 use crate::apply::write_atomic;
 use crate::config::{Config, Paths};
@@ -10,7 +10,9 @@ pub const SERVICE: &str = "agentcfg.service";
 
 pub fn install(paths: &Paths, config: &Config) -> Result<()> {
     let exe = std::env::current_exe()?;
-    let exe = exe.to_str().context("the path of agentcfg is not UTF-8")?;
+    let exe = exe.to_str().context(
+        "Couldn't use the path of the agentcfg program. Move it to a folder with a plain name.",
+    )?;
     let exe = exe
         .replace('\\', r"\\")
         .replace('"', "\\\"")
@@ -18,7 +20,7 @@ pub fn install(paths: &Paths, config: &Config) -> Result<()> {
         .replace('$', "$$");
     let service = format!(
         "[Unit]
-Description=Sync coding agent config from git
+Description=Sync coding agent config from a git repo
 Documentation=https://github.com/JuanDelPueblo/agentcfg
 
 [Service]
@@ -32,7 +34,7 @@ NoNewPrivileges=true
     let interval = &config.interval;
     let timer = format!(
         "[Unit]
-Description=Poll the agentcfg config repo
+Description=Run agentcfg sync regularly
 
 [Timer]
 OnActiveSec=10s
@@ -52,11 +54,11 @@ WantedBy=timers.target
     Ok(())
 }
 
-/// Runs a sync under systemd, where a missing SSH agent or PATH entry shows up.
+/// Runs one sync under systemd. This reveals a missing SSH agent or PATH entry right away.
 pub fn run_once() -> Result<()> {
     systemctl(&["start", SERVICE])
         .map(drop)
-        .context("see `journalctl --user -u agentcfg`")
+        .context("Run `journalctl --user -u agentcfg` to see why")
 }
 
 pub fn systemctl(args: &[&str]) -> Result<String> {
@@ -64,15 +66,19 @@ pub fn systemctl(args: &[&str]) -> Result<String> {
         .arg("--user")
         .args(args)
         .output()
-        .context("could not run systemctl")?;
+        .context("Couldn't run systemctl")?;
     if !output.status.success() {
         let message = String::from_utf8_lossy(&output.stderr);
-        bail!("systemctl --user {}: {}", args.join(" "), message.trim());
+        bail!(
+            "`systemctl --user {}` failed: {}",
+            args.join(" "),
+            message.trim()
+        );
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-/// Whether user services keep running after logout. None if logind cannot say.
+/// Returns whether user services keep running after logout, or None if logind cannot tell.
 pub fn lingering() -> Option<bool> {
     let id = Command::new("id").arg("-un").output().ok()?;
     let user = String::from_utf8(id.stdout).ok()?;

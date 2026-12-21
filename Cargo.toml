@@ -3,7 +3,7 @@ name = "agentcfg"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Sync global config for coding agents from a git repo"
+description = "Keep the global config of coding agents in sync from a git repo"
 repository = "https://github.com/JuanDelPueblo/agentcfg"
 
 [dependencies]

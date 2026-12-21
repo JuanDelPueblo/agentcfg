@@ -1,4 +1,4 @@
-//! The local checkout of the config repo. Only fetches, never pushes.
+//! Manages the local checkout of the config repo. This module fetches and never pushes.
 
 use crate::config::{Config, Paths};
 use anyhow::{Context, Result, bail};
@@ -43,11 +43,11 @@ impl<'a> Repo<'a> {
             remote,
             &branch,
         ])
-        .with_context(|| format!("could not fetch {}", hide_password(remote)))?;
+        .with_context(|| format!("Couldn't fetch {}", hide_password(remote)))?;
         let commit = self.git(&["rev-parse", "FETCH_HEAD^{commit}"])?;
         if self.config.require_signed {
             self.git(&["verify-commit", &commit]).with_context(|| {
-                format!("commit {} is not signed by a trusted key", &commit[..8])
+                format!("Commit {} isn't signed by a trusted key", &commit[..8])
             })?;
         }
         Ok(commit)
@@ -97,10 +97,18 @@ impl<'a> Repo<'a> {
                 .arg("-c")
                 .arg(format!("gpg.ssh.allowedSignersFile={}", signers.display()));
         }
-        let output = command.args(args).output().context("could not run git")?;
+        let output = command
+            .args(args)
+            .output()
+            .context("Couldn't run git. Install it and try again.")?;
         if !output.status.success() {
             let message = String::from_utf8_lossy(&output.stderr);
-            bail!("git {}: {}", args[0], hide_password(message.trim()));
+            // Git says nothing at all about a commit without a signature.
+            let message = match message.trim() {
+                "" => "Git gave no reason",
+                message => message,
+            };
+            bail!("`git {}` failed: {}", args[0], hide_password(message));
         }
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }

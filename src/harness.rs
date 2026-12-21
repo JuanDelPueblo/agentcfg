@@ -1,4 +1,4 @@
-//! Turns the config repo into the native files of each harness. Writes nothing.
+//! Turns the config repo into the native files of each harness. This module writes nothing.
 
 use crate::config::{Config, Harness, Paths};
 use crate::doc::{Format, KeyPath, leaves, merge};
@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// Name of the generated Claude Code plugin.
+/// The name of the generated Claude Code plugin.
 pub const PLUGIN: &str = "agentcfg";
 
 /// The keys agentcfg owns in a file it shares with the harness or the user.
@@ -17,7 +17,7 @@ pub const PLUGIN: &str = "agentcfg";
 pub struct Keys {
     pub format: Format,
     pub values: BTreeMap<KeyPath, Value>,
-    /// Tables owned as a whole: half an MCP server is worse than none.
+    /// The tables that agentcfg owns as a whole, because half an MCP server is worse than none.
     pub tables: BTreeSet<KeyPath>,
     /// The file can hold secrets.
     pub private: bool,
@@ -25,9 +25,9 @@ pub struct Keys {
 
 #[derive(Default, Debug)]
 pub struct Plan {
-    /// Files owned as a whole.
+    /// The files that agentcfg owns as a whole.
     pub files: BTreeMap<PathBuf, File>,
-    /// Folders owned as a whole, such as one skill.
+    /// The folders that agentcfg owns as a whole, such as one skill.
     pub folders: BTreeSet<PathBuf>,
     pub shared: BTreeMap<PathBuf, Keys>,
     pub warnings: Vec<String>,
@@ -137,7 +137,7 @@ impl Plan {
             }
         }
 
-        // The skills folder that Codex and OpenCode share.
+        // Codex and OpenCode both read this skills folder.
         if config.has(Harness::Codex) || config.has(Harness::Opencode) {
             plan.skills(&skills, &paths.home.join(".agents/skills"));
         }
@@ -153,8 +153,9 @@ impl Plan {
         servers.retain(|name, server| {
             let whole = server.get("command").is_some() || server.get("url").is_some();
             if !whole && !known.contains(name) {
-                self.warnings
-                    .push(format!("ignored settings for unknown MCP server `{name}`"));
+                self.warnings.push(format!(
+                    "Ignored settings for the MCP server `{name}`. Add the server to mcp.json."
+                ));
             }
             whole
         });
@@ -212,13 +213,16 @@ impl Plan {
             }
         }
         let mut values = leaves(&value);
-        // An empty parent is only a side effect of having no servers.
+        // An empty parent only means that there are no servers.
         values.retain(|key, value| {
             !(value.as_object().is_some_and(Map::is_empty)
                 && key.iter().map(String::as_str).eq(tables.iter().copied()))
         });
         if format == Format::Toml && values.values().any(has_null) {
-            bail!("{}: TOML has no null", file.display());
+            bail!(
+                "Couldn't write {}. Remove the null value, because TOML has none.",
+                file.display()
+            );
         }
         if !values.is_empty() {
             let keys = Keys {
@@ -266,11 +270,11 @@ fn read_servers(
     let mut known = BTreeSet::new();
     for (name, value) in source.servers()? {
         known.insert(name.clone());
-        let context = || format!("mcp.json: server `{name}`");
+        let context = || format!("Couldn't use the MCP server `{name}`");
         let valid = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
         if name.is_empty() || !name.chars().all(valid) {
             bail!(
-                "{}: use only letters, digits, - and _ in the name",
+                "{}. Use only letters, digits, - and _ in the name.",
                 context()
             );
         }
@@ -282,14 +286,14 @@ fn read_servers(
         secrets
             .fill(&mut value, &mut missing)
             .with_context(context)?;
-        // Checked before skipping, so a typo fails on every machine alike.
+        // This is checked before a server is skipped, so that a typo fails on every machine.
         let server = parse_server(value).with_context(context)?;
         if missing.is_empty() {
             out.insert(name, server);
         } else {
             let names: Vec<_> = missing.into_iter().collect();
             warnings.push(format!(
-                "skipped MCP server `{name}`: set {} in {}",
+                "Skipped the MCP server `{name}`. Set {} in {}.",
                 names.join(", "),
                 paths.show(&paths.secrets())
             ));
@@ -300,7 +304,7 @@ fn read_servers(
 
 fn parse_server(value: Value) -> Result<Server> {
     let Value::Object(mut map) = value else {
-        bail!("expected an object");
+        bail!("It must be a JSON object");
     };
     map.shift_remove("disabled");
     let kind = map.shift_remove("type");
@@ -309,34 +313,38 @@ fn parse_server(value: Value) -> Result<Server> {
         match map.shift_remove(key) {
             None => Ok(Map::new()),
             Some(Value::Object(map)) if map.values().all(Value::is_string) => Ok(map),
-            Some(_) => bail!("`{key}` must map names to strings"),
+            Some(_) => bail!("`{key}` must be an object with text values"),
         }
     };
     let env = strings("env")?;
     let headers = strings("headers")?;
     let args = match map.shift_remove("args") {
         None => Vec::new(),
-        Some(args) => serde_json::from_value(args).context("`args` must be a list of strings")?,
+        Some(args) => {
+            serde_json::from_value(args).context("`args` must be a list of text values")?
+        }
     };
     let command = map.shift_remove("command");
     let url = map.shift_remove("url");
     if let Some(key) = map.keys().next() {
-        bail!("`{key}` is not supported: put it in the harness's own config file");
+        bail!("mcp.json doesn't support `{key}`. Put it in the harness's own config file.");
     }
     match (command, url) {
         (Some(Value::String(command)), None) if headers.is_empty() => {
             if !matches!(kind, None | Some("stdio")) {
-                bail!("a server with a `command` has type `stdio`");
+                bail!("Set its `type` to `stdio`, or remove `type`.");
             }
             Ok(Server::Local { command, args, env })
         }
         (None, Some(Value::String(url))) if env.is_empty() && args.is_empty() => {
             if !matches!(kind, None | Some("http" | "streamable-http")) {
-                bail!("only `http` works in every harness");
+                bail!("Set its `type` to `http`, the only one that every harness supports.");
             }
             Ok(Server::Remote { url, headers })
         }
-        _ => bail!("needs either `command` (with `args`, `env`) or `url` (with `headers`)"),
+        _ => bail!(
+            "Give it a `command` with optional `args` and `env`, or a `url` with optional `headers`."
+        ),
     }
 }
 
@@ -412,7 +420,7 @@ fn claude_plugin(servers: &BTreeMap<String, Server>, hooks: Option<&Value>) -> R
         let manifest = json!({
             "name": PLUGIN,
             "version": "1.0.0",
-            "description": "MCP servers and hooks synced by agentcfg",
+            "description": "MCP servers and hooks from your config repo",
         });
         tree.insert(
             ".claude-plugin/plugin.json".into(),

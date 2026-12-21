@@ -14,16 +14,16 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-/// What agentcfg wrote last time. Holds hashes, never values.
+/// Records what agentcfg wrote last time. It holds hashes and never values.
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
     pub commit: Option<String>,
-    /// Unix time of the last run that finished without an error.
+    /// The Unix time of the last run that finished without an error.
     pub last_sync: Option<i64>,
     pub last_error: Option<String>,
     pub warnings: Vec<String>,
-    /// Local edits that were replaced, newest last.
+    /// The local edits that were replaced. The newest one is last.
     pub overwritten: Vec<Overwritten>,
     files: BTreeMap<PathBuf, String>,
     folders: BTreeSet<PathBuf>,
@@ -48,7 +48,7 @@ impl State {
         let file = paths.state();
         match fs::read(&file) {
             Ok(bytes) => serde_json::from_slice(&bytes)
-                .with_context(|| format!("{} is damaged", paths.show(&file))),
+                .with_context(|| format!("Couldn't read {}", paths.show(&file))),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(State::default()),
             Err(e) => Err(e).with_context(|| paths.show(&file)),
         }
@@ -68,7 +68,7 @@ pub enum Why {
     New,
     /// The repo changed.
     Update,
-    /// Something changed what agentcfg wrote.
+    /// Something else changed what agentcfg wrote.
     LocalEdit,
     /// It existed before agentcfg managed it.
     Replace,
@@ -123,7 +123,7 @@ impl Change {
         }
     }
 
-    /// Local edits this change replaces.
+    /// Lists the local edits that this change replaces.
     pub fn overwrites(&self, paths: &Paths) -> Vec<String> {
         match self {
             Change::Write {
@@ -143,22 +143,22 @@ impl Change {
 
     pub fn summary(&self, paths: &Paths) -> String {
         let (verb, note) = match self {
-            Change::MoveAside { .. } => ("replace", " (the current one moves to backups)"),
-            Change::Remove { edited: true, .. } => ("remove", " (edited locally, kept in backups)"),
-            Change::Remove { .. } => ("remove", ""),
+            Change::MoveAside { .. } => ("Replace", " (current one backed up)"),
+            Change::Remove { edited: true, .. } => ("Remove", " (local edit backed up)"),
+            Change::Remove { .. } => ("Remove", ""),
             Change::Write { why, .. } => match why {
-                Why::New => ("create", ""),
-                Why::LocalEdit => ("restore", " (edited locally, kept in backups)"),
-                Why::Replace => ("replace", " (the current one is kept in backups)"),
-                _ => ("update", ""),
+                Why::New => ("Create", ""),
+                Why::LocalEdit => ("Restore", " (local edit backed up)"),
+                Why::Replace => ("Replace", " (current one backed up)"),
+                _ => ("Update", ""),
             },
-            Change::Edit { old: None, .. } => ("create", ""),
-            Change::Edit { .. } => ("edit", ""),
+            Change::Edit { old: None, .. } => ("Create", ""),
+            Change::Edit { .. } => ("Edit", ""),
         };
         format!("{verb} {}{note}", paths.show(self.path()))
     }
 
-    /// The change in full, safe to print.
+    /// Describes the change in full, without secrets.
     pub fn details(&self, secrets: &Secrets) -> String {
         match self {
             Change::MoveAside { .. } | Change::Remove { .. } => String::new(),
@@ -169,7 +169,7 @@ impl Change {
                 let old = old.as_deref().filter(|_| !private).unwrap_or_default();
                 let (Ok(old), Ok(new)) = (std::str::from_utf8(old), std::str::from_utf8(new))
                 else {
-                    return "    (binary)\n".into();
+                    return "    Not a text file\n".into();
                 };
                 let diff = similar::TextDiff::from_lines(old, new);
                 let mut out = String::new();
@@ -187,7 +187,7 @@ impl Change {
                     let new = change.new.iter().map(|v| secrets.redact(&v.to_string()));
                     let new: String = new.collect();
                     let old = match &change.old {
-                        // Can be a secret typed into the file by hand.
+                        // The old value can be a secret that someone typed into the file.
                         Some(_) if is_sensitive(&change.key) => "(hidden)".to_string(),
                         Some(old) => secrets.redact(&old.to_string()),
                         None => String::new(),
@@ -217,11 +217,11 @@ fn is_sensitive(key: &[String]) -> bool {
 
 pub struct Outcome {
     pub changes: Vec<Change>,
-    /// Files that could not be handled. The rest still sync.
+    /// The files that could not be handled. The other files still sync.
     pub problems: Vec<(PathBuf, String)>,
 }
 
-/// Works out what would change. Reads the disk, writes nothing.
+/// Works out what would change. This reads the disk and writes nothing.
 pub fn compare(plan: &Plan, state: &State) -> Outcome {
     let mut out = Outcome {
         changes: Vec::new(),
@@ -322,7 +322,7 @@ fn compare_shared(
     };
     // Writes go through a link, so a file kept in a dotfiles repo stays linked.
     let target = match fs::symlink_metadata(path) {
-        Ok(_) => path.canonicalize().context("broken link")?,
+        Ok(_) => path.canonicalize().context("Couldn't follow the link")?,
         Err(e) if e.kind() == ErrorKind::NotFound => path.to_path_buf(),
         Err(e) => return Err(e.into()),
     };
@@ -331,10 +331,11 @@ fn compare_shared(
         return Ok(None);
     }
     let text = match &current {
-        Some((bytes, _)) => std::str::from_utf8(bytes).context("not UTF-8")?,
+        Some((bytes, _)) => std::str::from_utf8(bytes).context("Couldn't read it as text")?,
         None => "",
     };
-    let mut doc = Doc::parse(format, text).context("not changed, because it does not parse")?;
+    let mut doc =
+        Doc::parse(format, text).context("Couldn't read it. Fix the syntax and sync again")?;
 
     let (no_values, no_tables) = (BTreeMap::new(), BTreeSet::new());
     let values = want.map_or(&no_values, |w| &w.values);
@@ -360,7 +361,7 @@ fn compare_shared(
         if values.contains_key(*key) {
             continue;
         }
-        // A value changed since is the user's now, except inside a table owned as a whole.
+        // A value that changed since then belongs to the user now, except inside an owned table.
         let in_table = tables.iter().any(|table| key.starts_with(table));
         if let Some(old) = doc.get(key).filter(|v| in_table || sha_value(v) == **hash) {
             doc.remove(key);
@@ -428,12 +429,12 @@ fn compare_shared(
         doc.to_string()
     };
     // The harness must be able to read the result, so check it before it goes to disk.
-    let check = Doc::parse(format, &new).context("the edited file would not parse")?;
+    let check = Doc::parse(format, &new).context("Couldn't edit it without breaking the syntax")?;
     if values
         .iter()
         .any(|(key, value)| check.get(key).as_ref() != Some(value))
     {
-        bail!("not changed: its layout cannot hold the new values");
+        bail!("Couldn't add the new values to it. Move the file away and sync again.");
     }
     Ok(Some(Change::Edit {
         path: path.to_path_buf(),
@@ -560,7 +561,7 @@ fn carry_out(change: &Change, backup: &Backup, state: &State) -> Result<()> {
                 Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
             }
-            // Clears folders this leaves empty, up to the managed folder itself.
+            // Removes the folders that this leaves empty, up to the managed folder itself.
             if let Some(root) = state.folders.iter().find(|root| path.starts_with(root)) {
                 for dir in path
                     .ancestors()
@@ -600,7 +601,7 @@ fn carry_out(change: &Change, backup: &Backup, state: &State) -> Result<()> {
             if *wanted {
                 backup.copy_as(target, path)?;
             }
-            // Checked last: the harness may be running and saving its own changes.
+            // This is checked last, because the harness may be running and saving its own changes.
             unchanged(target, old.as_deref(), new)?;
             write_atomic(target, new, *mode)
         }
@@ -609,9 +610,9 @@ fn carry_out(change: &Change, backup: &Backup, state: &State) -> Result<()> {
 
 fn unchanged(path: &Path, old: Option<&[u8]>, new: &[u8]) -> Result<()> {
     let current = read(path)?.map(|(bytes, _)| bytes);
-    // Already new when two managed paths lead to the same file.
+    // The file is already new when two managed paths lead to the same file.
     if current.as_deref() != old && current.as_deref() != Some(new) {
-        bail!("changed while syncing; the next sync tries again");
+        bail!("It changed during the sync. Sync again.");
     }
     Ok(())
 }
@@ -643,7 +644,7 @@ impl Backup<'_> {
         if remove && fs::rename(path, &to).is_ok() {
             return Ok(());
         }
-        copy_all(path, &to).context("backup failed")?;
+        copy_all(path, &to).context("Couldn't back it up")?;
         if remove {
             if fs::symlink_metadata(path)?.is_dir() {
                 fs::remove_dir_all(path)?;
@@ -655,12 +656,12 @@ impl Backup<'_> {
     }
 
     fn copy_as(&self, from: &Path, name: &Path) -> Result<()> {
-        fs::copy(from, self.place(name)?).context("backup failed")?;
+        fs::copy(from, self.place(name)?).context("Couldn't back it up")?;
         Ok(())
     }
 }
 
-/// Copies without following links.
+/// Copies a file or folder without following links.
 fn copy_all(from: &Path, to: &Path) -> Result<()> {
     let kind = fs::symlink_metadata(from)?.file_type();
     if kind.is_symlink() {
@@ -677,7 +678,7 @@ fn copy_all(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The content of a file and the metadata of the path itself, or None if nothing is there.
+/// Returns the content of a file and the metadata of the path itself, or None if nothing exists.
 fn read(path: &Path) -> Result<Option<(Vec<u8>, Metadata)>> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -688,15 +689,20 @@ fn read(path: &Path) -> Result<Option<(Vec<u8>, Metadata)>> {
         Ok(real) if real.is_file() => Ok(Some((fs::read(path)?, meta))),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(Some((Vec::new(), meta))), // broken link
         Err(e) => Err(e.into()),
-        Ok(_) => bail!("not a file"),
+        Ok(_) => bail!(
+            "Couldn't write it, because a folder has the same name. Move the folder away and sync again."
+        ),
     }
 }
 
-/// Writes through a temporary file, so a reader never sees half a file.
+/// Writes through a temporary file, so that a reader never sees half a file.
 pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
-    let dir = path.parent().context("no parent folder")?;
-    fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
-    let name = path.file_name().context("no file name")?.to_string_lossy();
+    let dir = path.parent().context("It has no parent folder")?;
+    fs::create_dir_all(dir).with_context(|| format!("Couldn't create {}", dir.display()))?;
+    let name = path
+        .file_name()
+        .context("It has no file name")?
+        .to_string_lossy();
     let temp = dir.join(format!(".{name}.agentcfg-{}", std::process::id()));
     let _ = fs::remove_file(&temp);
     let write = || -> std::io::Result<()> {

@@ -30,7 +30,7 @@ impl Doc {
                 let text = if text.trim().is_empty() { "{}\n" } else { text };
                 let root = CstRootNode::parse(text, &ParseOptions::default())?;
                 if root.object_value().is_none() {
-                    bail!("expected a JSON object");
+                    bail!("The file must contain a JSON object");
                 }
                 Ok(Doc::Json(root))
             }
@@ -59,7 +59,7 @@ impl Doc {
     }
 
     pub fn set(&mut self, path: &[String], value: &Value) -> Result<()> {
-        let (last, parents) = path.split_last().context("empty key")?;
+        let (last, parents) = path.split_last().context("The key is empty")?;
         match self {
             Doc::Json(root) => {
                 let mut object = root.object_value_or_set();
@@ -84,11 +84,11 @@ impl Doc {
                     table = table
                         .get_mut(key)
                         .and_then(Item::as_table_like_mut)
-                        .context("not a table")?;
+                        .context("The key isn't a table")?;
                 }
                 let mut new = json_to_toml(value)?;
                 match table.get_mut(last) {
-                    // In place, because `insert` drops the comment above the key.
+                    // The value is replaced in place, because `insert` drops the comment above the key.
                     Some(item) => {
                         if let Some(old) = item.as_value() {
                             *new.decor_mut() = old.decor().clone();
@@ -104,7 +104,7 @@ impl Doc {
         Ok(())
     }
 
-    /// Removes a key, then the parents this leaves empty.
+    /// Removes a key, and then any parent tables that this leaves empty.
     pub fn remove(&mut self, path: &[String]) {
         match self {
             Doc::Json(root) => {
@@ -187,7 +187,7 @@ pub fn parse_toml(text: &str) -> Result<Value> {
 
 fn item_to_json(item: &Item) -> Result<Value> {
     match item {
-        Item::None => bail!("no value"),
+        Item::None => bail!("The key has no value"),
         Item::Value(value) => value_to_json(value),
         Item::Table(table) => table_to_json(table),
         Item::ArrayOfTables(tables) => tables
@@ -212,10 +212,10 @@ fn value_to_json(value: &toml_edit::Value) -> Result<Value> {
         T::String(s) => Value::String(s.value().clone()),
         T::Integer(i) => (*i.value()).into(),
         T::Float(f) => serde_json::Number::from_f64(*f.value())
-            .context("inf and nan are not supported")?
+            .context("Infinity and NaN aren't supported")?
             .into(),
         T::Boolean(b) => Value::Bool(*b.value()),
-        T::Datetime(_) => bail!("dates are not supported"),
+        T::Datetime(_) => bail!("Dates aren't supported"),
         T::Array(a) => Value::Array(a.iter().map(value_to_json).collect::<Result<_>>()?),
         T::InlineTable(t) => table_to_json(t)?,
     })
@@ -223,11 +223,11 @@ fn value_to_json(value: &toml_edit::Value) -> Result<Value> {
 
 fn json_to_toml(value: &Value) -> Result<toml_edit::Value> {
     Ok(match value {
-        Value::Null => bail!("TOML has no null"),
+        Value::Null => bail!("TOML files can't hold null"),
         Value::Bool(b) => (*b).into(),
         Value::Number(n) => match n.as_i64() {
             Some(i) => i.into(),
-            None => n.as_f64().context("number out of range")?.into(),
+            None => n.as_f64().context("The number is too large")?.into(),
         },
         Value::String(s) => s.as_str().into(),
         Value::Array(a) => {
@@ -261,7 +261,7 @@ pub fn merge(base: &mut Value, over: Value) {
     }
 }
 
-/// The value as single keys. Arrays and empty objects count as one value.
+/// Splits a value into single keys. An array or an empty object counts as one value.
 pub fn leaves(value: &Value) -> BTreeMap<KeyPath, Value> {
     fn walk(value: &Value, path: &mut KeyPath, out: &mut BTreeMap<KeyPath, Value>) {
         match value {

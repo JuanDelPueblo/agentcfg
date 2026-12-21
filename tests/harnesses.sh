@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Syncs a throwaway home, then asks the real CLIs what they loaded from it.
-# Usage: tests/harnesses.sh <agentcfg binary>. Needs claude, codex, opencode 2 and agy on PATH.
+# Usage: tests/harnesses.sh <agentcfg binary>
+# This needs claude, codex, opencode (version 2) and agy on PATH.
 set -euo pipefail
 
 agentcfg=$(realpath "$1")
@@ -17,14 +18,14 @@ trap cleanup EXIT
 
 check() { # check <what> <expected text> <actual text>
   if grep -qF -- "$2" <<<"$3"; then
-    echo "ok    $1"
+    echo "OK     $1"
   else
-    echo "FAIL  $1: expected '$2' in:"
+    echo "Error  $1. Expected '$2' in:"
     printf '%s\n' "$3" | head -30
   fi
 }
 
-# The example repo, with servers that need no network.
+# Use the example repo, but with MCP servers that need no network.
 cp -R "$root/examples/config-repo" "$work/repo"
 cat >"$work/repo/common/mcp.json" <<'JSON'
 { "mcpServers": {
@@ -90,10 +91,10 @@ done
 wait
 {
   out=$("$agentcfg" doctor 2>&1 || true)
-  check "doctor finds every harness" "agy: " "$out"
-  check "doctor reports unapproved codex hooks" "codex skips 1 hook(s)" "$out"
-  check "running the harnesses caused no drift" "files match the last synced commit" "$out"
+  check "doctor finds every harness" 'Found `agy`' "$out"
+  check "doctor reports unapproved codex hooks" "Codex is skipping 1 new or changed hook" "$out"
+  check "running the harnesses caused no drift" "Files match the last synced commit" "$out"
 } >"$work/doctor.log"
 
 cat "$work"/*.log
-! grep -q '^FAIL' "$work"/*.log
+! grep -q '^Error  ' "$work"/*.log

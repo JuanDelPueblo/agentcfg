@@ -18,7 +18,7 @@ const MCP: &str = r#"{"mcpServers": {
 const SKILL: &str = "---\nname: a\ndescription: d\n---\nbody\n";
 
 impl Machine {
-    /// A remote with a bit of everything, and an empty home.
+    /// Creates a remote with a bit of everything, and an empty home.
     fn new() -> Machine {
         let machine = Machine {
             dir: TempDir::new().unwrap(),
@@ -92,7 +92,7 @@ impl Machine {
         );
     }
 
-    /// Commits files to the remote. Empty text deletes one.
+    /// Commits files to the remote. Empty text deletes the file.
     fn push(&self, files: &[(&str, &str)]) {
         for (rel, text) in files {
             let path = self.remote().join(rel);
@@ -256,8 +256,8 @@ fn writes_every_harness() {
         !m.read(".local/state/agentcfg/state.json")
             .contains("s3cr3t")
     );
-    assert!(m.ok(&["sync"]).contains("up to date"));
-    assert!(m.ok(&["diff"]).contains("nothing to change"));
+    assert!(m.ok(&["sync"]).contains("Up to date"));
+    assert!(m.ok(&["diff"]).contains("No changes"));
     assert!(m.backups().is_empty());
 }
 
@@ -266,7 +266,7 @@ fn profile_and_missing_secret() {
     let m = Machine::new();
     let out = m.init(&["--profile", "server"]);
     assert!(
-        out.contains("skipped MCP server `docs`: set DOCS_TOKEN"),
+        out.contains("Skipped the MCP server `docs`. Set DOCS_TOKEN"),
         "{out}"
     );
     let text = m.read(".claude/CLAUDE.md");
@@ -354,7 +354,7 @@ fn a_server_goes_away_with_what_codex_added_to_it() {
             + "\n[mcp_servers.docs.tools.find]\napproval_mode = \"approve\"\n"),
     );
     assert!(
-        m.ok(&["sync"]).contains("up to date"),
+        m.ok(&["sync"]).contains("Up to date"),
         "codex's own keys are not an edit"
     );
     m.push(&[
@@ -414,7 +414,7 @@ fn first_sync_backs_up_what_it_replaces() {
         assert_eq!(fs::read_to_string(file).unwrap(), text);
     }
     assert!(backups.iter().any(|p| p.ends_with(".codex/config.toml")));
-    assert!(m.ok(&["sync"]).contains("up to date"));
+    assert!(m.ok(&["sync"]).contains("Up to date"));
 }
 
 #[test]
@@ -429,7 +429,7 @@ fn local_edits_are_undone_and_reported() {
     );
     let status = m.ok(&["status"]);
     assert!(
-        status.contains("Changed locally") && status.contains(".claude/CLAUDE.md"),
+        status.contains("Changed on this machine") && status.contains(".claude/CLAUDE.md"),
         "{status}"
     );
     m.ok(&["sync"]);
@@ -439,7 +439,10 @@ fn local_edits_are_undone_and_reported() {
         json!({"model": "opus", "env": {"A": "1"}, "theme": "dark"})
     );
     let status = m.ok(&["status"]);
-    assert!(status.contains("Local edits replaced so far"), "{status}");
+    assert!(
+        status.contains("Local edits that were replaced"),
+        "{status}"
+    );
     assert!(
         status.contains("~/.claude/settings.json: model"),
         "{status}"
@@ -466,13 +469,13 @@ fn bad_commit_keeps_the_last_good_one() {
             ("common/AGENTS.md", &format!("never applied {file}\n")),
         ]);
         let out = m.fails(&["sync"]);
-        assert!(out.contains("not usable"), "{out}");
+        assert!(out.contains("Couldn't apply commit"), "{out}");
         assert!(m.read(".claude/CLAUDE.md").contains("be brief"));
         // Local edits are still undone while the newest commit is broken.
         fs::remove_file(m.path(".codex/AGENTS.md")).unwrap();
         m.fails(&["sync"]);
         assert!(m.read(".codex/AGENTS.md").contains("be brief"));
-        assert!(m.fails(&["status"]).contains("not usable"));
+        assert!(m.fails(&["status"]).contains("Couldn't apply commit"));
         m.git(&["reset", "-q", "--hard", "HEAD~1"]);
     }
     m.push(&[("common/AGENTS.md", "fixed\n")]);
@@ -488,7 +491,7 @@ fn offline_and_wrong_repo_remove_nothing() {
     m.init(&[]);
     let away = m.dir.path().join("away");
     fs::rename(m.remote(), &away).unwrap();
-    assert!(m.fails(&["sync"]).contains("could not fetch"));
+    assert!(m.fails(&["sync"]).contains("Couldn't fetch"));
     assert!(m.path(".claude/skills/a/SKILL.md").exists());
     fs::rename(&away, m.remote()).unwrap();
     m.git(&["mv", "common", "elsewhere"]);
@@ -504,11 +507,18 @@ fn no_harnesses_removes_everything_synced() {
     m.write(".codex/config.toml", "own = 1\n");
     m.init(&[]);
     let config = m.read(".config/agentcfg/config.toml");
-    let (start, rest) = config.split_once("harnesses = [").unwrap();
-    let rest = rest.split_once(']').unwrap().1;
+    // The removal guide tells people to edit this one line, so it has to stay one line.
+    let line = config
+        .lines()
+        .find(|l| l.starts_with("harnesses = ["))
+        .unwrap();
+    assert!(
+        line.ends_with(']') && config.contains("\n[homes]\n"),
+        "{config}"
+    );
     m.write(
         ".config/agentcfg/config.toml",
-        &format!("{start}harnesses = []{rest}"),
+        &config.replace(line, "harnesses = []"),
     );
     m.ok(&["sync"]);
     assert_eq!(m.read(".codex/config.toml"), "own = 1\n");
@@ -550,7 +560,7 @@ fn unreadable_local_file_does_not_block_the_rest() {
     ]);
     let out = m.fails(&["sync"]);
     assert!(
-        out.contains("opencode.json: not changed, because it does not parse"),
+        out.contains("opencode.json: Couldn't read it. Fix the syntax"),
         "{out}"
     );
     assert_eq!(m.read(".config/opencode/opencode.json"), "{ broken");
@@ -586,10 +596,10 @@ fn links_in_the_home_stay_links() {
         "---\nname: a\ndescription: two\n---\n",
     )]);
     m.ok(&["sync"]);
-    assert!(m.ok(&["sync"]).contains("up to date"));
+    assert!(m.ok(&["sync"]).contains("Up to date"));
     let config = m
         .read(".config/agentcfg/config.toml")
-        .replace("\"claude\",", "");
+        .replace("\"claude\", ", "");
     m.write(".config/agentcfg/config.toml", &config);
     m.ok(&["sync"]);
     assert!(m.read(".agents/skills/a/SKILL.md").contains("two"));
@@ -602,7 +612,10 @@ fn repo_links_cannot_reach_the_machine() {
     m.write(".ssh/id", "private\n");
     symlink(m.path(".ssh"), m.remote().join("common/skills/a/keys")).unwrap();
     m.push(&[]);
-    assert!(m.fails(&["sync"]).contains("links outside the config repo"));
+    assert!(
+        m.fails(&["sync"])
+            .contains("Replace the link with a file inside the config repo")
+    );
     assert!(!m.path(".agents/skills/a/keys").exists());
 }
 
@@ -628,7 +641,7 @@ fn signed_commits_only() {
         "--allowed-signers",
         signers.to_str().unwrap(),
     ];
-    assert!(m.fails(&init).contains("not signed by a trusted key"));
+    assert!(m.fails(&init).contains("isn't signed by a trusted key"));
     assert!(!m.path(".claude").exists());
 
     let signing = format!("user.signingkey={}", key.display());
@@ -648,7 +661,7 @@ fn signed_commits_only() {
     ]);
     m.ok(&init);
     m.push(&[("common/AGENTS.md", "unsigned\n")]);
-    assert!(m.fails(&["sync"]).contains("not signed"));
+    assert!(m.fails(&["sync"]).contains("isn't signed"));
     assert!(m.read(".claude/CLAUDE.md").contains("be brief"));
 }
 
@@ -667,5 +680,5 @@ fn the_example_repo_is_valid() {
     m.push(&[]);
     m.write(".config/agentcfg/secrets.env", "GITHUB_TOKEN=x\n");
     let out = m.init(&["--profile", "desktop"]);
-    assert!(!out.contains("warning"), "{out}");
+    assert!(!out.contains("Warning"), "{out}");
 }

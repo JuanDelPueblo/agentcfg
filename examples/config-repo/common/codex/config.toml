@@ -1,3 +1,3 @@
-# Merged into ~/.codex/config.toml key by key.
+# agentcfg merges these keys into ~/.codex/config.toml.
 [mcp_servers.context7]
 startup_timeout_sec = 20

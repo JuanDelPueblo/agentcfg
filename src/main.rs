@@ -18,7 +18,7 @@ use secrets::Secrets;
 use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 
-/// Sync global config for coding agents from a git repo.
+/// Keep the global config of your coding agents in sync from a git repo
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -28,43 +28,43 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Set up this machine: preview, first sync, then a systemd user timer
+    /// Set up this machine, sync it, and turn on background sync
     Init(Init),
-    /// Fetch the config repo and apply it now
+    /// Sync now
     Sync,
     /// Show what the next sync would change
     Diff,
-    /// Show the synced commit, warnings and local edits
+    /// Show the last synced commit, warnings, and local edits
     Status,
-    /// Check git access, the timer and the harnesses
+    /// Find problems with git, background sync, and each harness
     Doctor,
-    /// Install the systemd timer again, after changing `interval` or moving the binary
+    /// Turn on background sync, or update it after you change `interval`
     InstallService,
 }
 
 #[derive(Args)]
 struct Init {
-    /// Git URL of your config repo
+    /// The git URL of your config repo
     remote: String,
-    /// Folder of the config repo to layer on top of common/, such as `server`
+    /// The config repo folder to add on top of common/, such as `server`
     #[arg(long)]
     profile: Option<String>,
-    /// Branch to follow instead of the default one
+    /// The branch to sync instead of the default one
     #[arg(long)]
     branch: Option<String>,
-    /// Private key for the git remote, such as a read-only deploy key
+    /// The SSH key that can read the config repo
     #[arg(long)]
     ssh_key: Option<String>,
-    /// Refuse commits that are not signed by a key in this SSH allowed-signers file
+    /// Only sync commits signed by a key in this SSH allowed-signers file
     #[arg(long, value_name = "FILE")]
     allowed_signers: Option<String>,
-    /// Do not ask before writing
+    /// Apply the changes without asking
     #[arg(long, short)]
     yes: bool,
-    /// Replace the settings of an earlier init
+    /// Replace this machine's agentcfg settings
     #[arg(long)]
     force: bool,
-    /// Do not install the systemd timer
+    /// Leave background sync off
     #[arg(long)]
     no_service: bool,
 }
@@ -79,7 +79,7 @@ fn main() -> ExitCode {
         Command::InstallService => {
             service::install(&paths, &Config::load(&paths)?)?;
             println!(
-                "installed {}",
+                "Installed background sync in {}",
                 paths.show(&paths.units().join(service::TIMER))
             );
             Ok(true)
@@ -89,13 +89,13 @@ fn main() -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(e) => {
-            eprintln!("error: {e:#}");
+            eprintln!("Error: {e:#}");
             ExitCode::FAILURE
         }
     }
 }
 
-/// Only one agentcfg works on the files at a time.
+/// Makes sure that only one agentcfg process works on the files at a time.
 fn lock(paths: &Paths) -> Result<std::fs::File> {
     std::fs::create_dir_all(paths.state_dir())?;
     let file = std::fs::File::create(paths.state_dir().join("lock"))?;
@@ -106,24 +106,24 @@ fn lock(paths: &Paths) -> Result<std::fs::File> {
 fn init(paths: &Paths, args: Init) -> Result<bool> {
     if paths.config().exists() && !args.force {
         bail!(
-            "already set up: edit {} and run `agentcfg sync`, or pass --force",
+            "This machine is already set up. Edit {} and run `agentcfg sync`, or add --force to start over.",
             paths.show(&paths.config())
         );
     }
     if !args.yes && !std::io::stdin().is_terminal() {
-        bail!("cannot ask for confirmation here: pass --yes");
+        bail!("Couldn't ask for confirmation. Add --yes to apply the changes without asking.");
     }
     // The timer runs in another folder, so relative paths have to be resolved now.
     let absolute = |path: String| -> Result<String> {
         let full =
             std::path::absolute(paths.expand(&path).unwrap_or_else(|_| path.clone().into()))?;
         if !full.exists() {
-            bail!("{path} does not exist");
+            bail!("Couldn't find {path}");
         }
         full.into_os_string()
             .into_string()
             .ok()
-            .context("path is not UTF-8")
+            .context("The path has characters that aren't valid text")
     };
     let remote = if std::path::Path::new(&args.remote).is_dir() {
         absolute(args.remote)?
@@ -154,17 +154,22 @@ fn init(paths: &Paths, args: Init) -> Result<bool> {
     print_changes(paths, &secrets, &outcome, true);
     print_warnings(&plan.warnings);
     if !args.yes {
-        print!("\nApply this? [y/N] ");
+        print!("\nApply these changes? [y/N] ");
         std::io::stdout().flush()?;
         let mut answer = String::new();
         std::io::stdin().read_line(&mut answer)?;
         if !matches!(answer.trim(), "y" | "Y" | "yes") {
-            println!("Nothing written.");
+            println!("Canceled.");
             return Ok(false);
         }
     }
 
-    let text = toml_edit::ser::to_string_pretty(&config)?;
+    // People edit this file, so each list gets one line and `homes` gets its own section.
+    let mut document = toml_edit::ser::to_document(&config)?;
+    if let Some(Ok(homes)) = document.remove("homes").map(toml_edit::Item::into_table) {
+        document.insert("homes", toml_edit::Item::Table(homes));
+    }
+    let text = document.to_string();
     apply::write_atomic(&paths.config(), text.as_bytes(), 0o600)?;
     if !paths.secrets().exists() {
         let text = "# Values for ${NAME} in mcp.json, one NAME=value per line.\n";
@@ -173,18 +178,18 @@ fn init(paths: &Paths, args: Init) -> Result<bool> {
     let ok = finish(paths, &repo, &commit, &plan, &mut outcome, &mut state, None)?;
     drop(_lock);
     println!(
-        "\nSynced {}. Settings: {}",
+        "\nSynced commit {}. Settings are in {}.",
         &commit[..8],
         paths.show(&paths.config())
     );
 
     if !args.no_service {
-        service::install(paths, &config).context("synced, but the timer was not installed")?;
-        service::run_once().context("synced, but a sync under systemd fails")?;
-        println!("Polling every {}.", config.interval);
+        service::install(paths, &config).context("Synced, but couldn't turn on background sync")?;
+        service::run_once().context("Synced, but background sync failed")?;
+        println!("Background sync runs every {}.", config.interval);
         if service::lingering() == Some(false) {
             println!(
-                "On a server, keep it running after logout: sudo loginctl enable-linger \"$(id -un)\""
+                "To keep it running after you log out, run: sudo loginctl enable-linger \"$(id -un)\""
             );
         }
     }
@@ -209,15 +214,15 @@ fn sync_locked(paths: &Paths, config: &Config, state: &mut State) -> Result<bool
     let (commit, plan, error) = newest_usable(paths, config, &secrets, &repo, state)?;
     let mut outcome = apply::compare(&plan, state);
     if outcome.changes.is_empty() && error.is_none() {
-        println!("up to date at {}", &commit[..8]);
+        println!("Up to date with commit {}", &commit[..8]);
     }
     print_changes(paths, &secrets, &outcome, false);
     print_warnings(&plan.warnings);
     finish(paths, &repo, &commit, &plan, &mut outcome, state, error)
 }
 
-/// The plan for the newest commit. If that one is unreachable or broken, the plan for the last
-/// good commit and the reason, so that local files stay in place.
+/// Returns the plan for the newest commit. If that commit can't be fetched or is broken, this
+/// returns the plan for the last good commit and the reason, so that local files stay in place.
 fn newest_usable(
     paths: &Paths,
     config: &Config,
@@ -228,7 +233,7 @@ fn newest_usable(
     let newest = repo.fetch().and_then(|commit| {
         repo.checkout(&commit)?;
         let plan = Plan::build(paths, config, secrets)
-            .with_context(|| format!("commit {} is not usable", &commit[..8]))?;
+            .with_context(|| format!("Couldn't apply commit {}", &commit[..8]))?;
         Ok((commit, plan))
     });
     match (newest, &state.commit) {
@@ -261,7 +266,7 @@ fn finish(
         errors.push(format!("{}: {problem}", paths.show(path)));
     }
     for error in &errors {
-        eprintln!("error: {error}");
+        eprintln!("Error: {error}");
     }
     state.commit = Some(commit.to_string());
     state.warnings = plan.warnings.clone();
@@ -285,17 +290,17 @@ fn diff(paths: &Paths) -> Result<bool> {
     if let Some(good) = &state.commit {
         repo.checkout(good)?; // `status` reads the last applied commit
     }
-    println!("{} {}", &commit[..8], repo.subject(&commit)?);
+    println!("Commit {} {}", &commit[..8], repo.subject(&commit)?);
     if outcome.changes.is_empty() {
-        println!("nothing to change");
+        println!("No changes");
     }
     print_changes(paths, &secrets, &outcome, true);
     print_warnings(&plan.warnings);
     for (path, problem) in &outcome.problems {
-        eprintln!("error: {}: {problem}", paths.show(path));
+        eprintln!("Error: {}: {problem}", paths.show(path));
     }
     if let Some(error) = &error {
-        eprintln!("error: {error}");
+        eprintln!("Error: {error}");
     }
     Ok(error.is_none() && outcome.problems.is_empty())
 }
@@ -304,43 +309,46 @@ fn status(paths: &Paths) -> Result<bool> {
     let config = Config::load(paths)?;
     let _lock = lock(paths)?;
     let state = State::load(paths)?;
-    println!("remote   {}", git::hide_password(&config.remote));
-    println!("profile  {}", config.profile.as_deref().unwrap_or("(none)"));
+    println!("Config repo      {}", git::hide_password(&config.remote));
+    println!(
+        "Profile          {}",
+        config.profile.as_deref().unwrap_or("None")
+    );
     let Some(commit) = &state.commit else {
-        println!("commit   nothing synced yet");
+        println!("Commit           Nothing synced yet. Run `agentcfg sync`.");
         return Ok(false);
     };
     let repo = Repo::open(&config, paths)?;
     let subject = repo.subject(commit).unwrap_or_default();
-    println!("commit   {} {subject}", &commit[..8]);
+    println!("Commit           {} {subject}", &commit[..8]);
     println!(
-        "synced   {}",
-        state.last_sync.map_or("never without errors".into(), ago)
+        "Last sync        {}",
+        state.last_sync.map_or("Never finished".into(), ago)
     );
     let timer = service::systemctl(&["is-active", service::TIMER]);
     println!(
-        "timer    {}",
+        "Background sync  {}",
         if timer.is_ok() {
-            "running"
+            "On"
         } else {
-            "not running"
+            "Off. Run `agentcfg install-service`."
         }
     );
     print_warnings(&state.warnings);
     if let Some(error) = &state.last_error {
-        println!("error: {error}");
+        println!("Error: {error}");
     }
 
     let secrets = Secrets::load(&paths.secrets())?;
     let outcome = apply::compare(&Plan::build(paths, &config, &secrets)?, &state);
     if !outcome.changes.is_empty() {
-        println!("\nChanged locally, the next sync will:");
+        println!("\nChanged on this machine. The next sync will:");
         print_changes(paths, &secrets, &outcome, false);
     }
     if !state.overwritten.is_empty() {
-        println!("\nLocal edits replaced so far:");
+        println!("\nLocal edits that were replaced:");
         for edit in &state.overwritten {
-            println!("  {} ({})", edit.what, ago(edit.time));
+            println!("  {} ({})", edit.what, ago(edit.time).to_lowercase());
         }
     }
     Ok(state.last_error.is_none())
@@ -357,16 +365,22 @@ fn print_changes(paths: &Paths, secrets: &Secrets, outcome: &Outcome, details: b
 
 fn print_warnings(warnings: &[String]) {
     for warning in warnings {
-        println!("warning: {warning}");
+        println!("Warning: {warning}");
     }
+}
+
+/// Writes "1 hook" or "2 hooks".
+fn count(number: i64, noun: &str) -> String {
+    let plural = if number == 1 { "" } else { "s" };
+    format!("{number} {noun}{plural}")
 }
 
 fn ago(time: i64) -> String {
     let seconds = (jiff::Timestamp::now().as_second() - time).max(0);
     match seconds {
-        0..60 => format!("{seconds}s ago"),
-        60..3600 => format!("{}min ago", seconds / 60),
-        3600..86400 => format!("{}h ago", seconds / 3600),
-        _ => format!("{} days ago", seconds / 86400),
+        0..60 => "Just now".to_string(),
+        60..3600 => format!("{} ago", count(seconds / 60, "minute")),
+        3600..86400 => format!("{} ago", count(seconds / 3600, "hour")),
+        _ => format!("{} ago", count(seconds / 86400, "day")),
     }
 }

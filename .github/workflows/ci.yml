@@ -7,7 +7,7 @@ on:
   pull_request:
   workflow_dispatch:
   schedule:
-    # Harness config formats change often, so test the newest CLIs weekly.
+    # The config formats of the harnesses change often, so this tests the newest CLIs every week.
     - cron: "17 5 * * 1"
 
 permissions:
@@ -57,7 +57,7 @@ jobs:
           if-no-files-found: error
 
   harnesses:
-    name: real harness CLIs
+    name: harnesses
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -65,7 +65,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with: { name: agentcfg-x86_64-linux, path: dist }
-      - name: Install the newest CLIs
+      - name: Install the newest harness CLIs
         run: |
           npm install --global @anthropic-ai/claude-code @openai/codex @opencode/cli
           curl -fsSL https://antigravity.google/cli/install.sh | bash
@@ -73,7 +73,7 @@ jobs:
       - run: chmod +x dist/agentcfg-x86_64-linux && tests/harnesses.sh dist/agentcfg-x86_64-linux
 
   systemd:
-    name: systemd user timer
+    name: systemd
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -99,7 +99,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with: { path: dist, merge-multiple: true }
-      - name: The tag must match Cargo.toml
+      - name: Check that the tag matches Cargo.toml
         run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
       - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
         env:

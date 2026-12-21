@@ -13,7 +13,9 @@ pub struct Secrets {
 impl Secrets {
     pub fn load(file: &Path) -> Result<Self> {
         match std::fs::read_to_string(file) {
-            Ok(text) => Self::parse(&text).with_context(|| format!("in {}", file.display())),
+            Ok(text) => {
+                Self::parse(&text).with_context(|| format!("Couldn't read {}", file.display()))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Secrets::default()),
             Err(e) => Err(e).with_context(|| file.display().to_string()),
         }
@@ -31,7 +33,7 @@ impl Secrets {
             let (name, value) = line
                 .split_once('=')
                 .filter(|(name, _)| is_name(name.trim()))
-                .with_context(|| format!("line {}: expected NAME=value", number + 1))?;
+                .with_context(|| format!("Line {} isn't in the form NAME=value", number + 1))?;
             let value = value.trim();
             let quoted = ['"', '\'']
                 .iter()
@@ -41,7 +43,7 @@ impl Secrets {
         Ok(Secrets { values })
     }
 
-    /// Expands every string in the value. Unset names are collected in `missing`.
+    /// Expands every string in the value, and collects the names that are not set in `missing`.
     pub fn fill(&self, value: &mut Value, missing: &mut BTreeSet<String>) -> Result<()> {
         match value {
             Value::String(text) => *text = self.expand(text, missing)?,
@@ -67,7 +69,7 @@ impl Secrets {
         while let Some(start) = rest.find("${") {
             out.push_str(&rest[..start]);
             let body = &rest[start + 2..];
-            let end = body.find('}').context("`${` without `}`")?;
+            let end = body.find('}').context("A `${` has no closing `}`")?;
             let body_text = &body[..end];
             rest = &body[end + 1..];
             let (name, default) = match body_text.split_once(":-") {
@@ -75,7 +77,7 @@ impl Secrets {
                 None => (body_text.strip_prefix("env:").unwrap_or(body_text), None),
             };
             if !is_name(name) {
-                bail!("`${{{body_text}}}` is not a variable");
+                bail!("`${{{body_text}}}` isn't a valid variable name");
             }
             match self.values.get(name).filter(|v| !v.is_empty()) {
                 Some(value) => out.push_str(value),
@@ -91,11 +93,11 @@ impl Secrets {
         Ok(out)
     }
 
-    /// Blanks out secret values in text meant for a terminal.
+    /// Replaces secret values with `***` in text that is meant for a terminal.
     pub fn redact(&self, text: &str) -> String {
         let mut values: Vec<String> = Vec::new();
         for value in self.values.values().filter(|v| v.len() >= 4) {
-            // Also as it looks inside JSON.
+            // The value looks different inside JSON when it has quotes or backslashes.
             let json = Value::from(value.as_str()).to_string();
             values.push(json[1..json.len() - 1].to_string());
             values.push(value.clone());
@@ -140,7 +142,7 @@ mod tests {
     #[test]
     fn rejects_bad_input_without_echoing_it() {
         let error = Secrets::parse("A=1\nhunter2\n").err().unwrap().to_string();
-        assert!(error.contains("line 2") && !error.contains("hunter2"));
+        assert!(error.contains("Line 2") && !error.contains("hunter2"));
         let secrets = Secrets::default();
         assert!(secrets.expand("${a b}", &mut BTreeSet::new()).is_err());
         assert!(secrets.expand("${A", &mut BTreeSet::new()).is_err());
