@@ -11,7 +11,11 @@ agentcfg is a small Rust program that systemd starts every few minutes. It does 
 5. `src/apply.rs` compares the plan with the disk and with the record of the last sync (`State`). It then writes the differences.
 6. `src/doc.rs` edits single keys in JSON and TOML files and keeps the comments and the order of the other keys.
 
-Two more files support the other commands. `src/service.rs` installs the systemd timer, and `src/doctor.rs` runs the checks of `agentcfg doctor`.
+Three more files support the commands:
+
+- `src/preview.rs` describes the changes for a person: the summary that `agentcfg init` shows, and the details that `agentcfg diff` shows. The plan labels each path with its agent and purpose (`Label`), and the preview uses these labels to group the changes.
+- `src/service.rs` installs the systemd timer.
+- `src/doctor.rs` runs the checks of `agentcfg doctor`.
 
 If the newest commit can't be fetched or used, the sync goes on with the last good commit. This still undoes local edits, but the command reports the error and exits with a failure, so the problem shows up in systemd.
 
@@ -33,11 +37,13 @@ Skills and MCP servers are owned as a whole. When the repo removes a server, age
 - **A separate copy of the skills for Antigravity.** T3 Code gives Antigravity its own profile, and it adds `~/.gemini/config/skills` to that profile but not `~/.agents/skills`. Listing the shared folder in `skills.json` would also work, but the user may already have their own `skills.json`.
 - **Secrets written into the config files.** Not every harness can read environment variables in its MCP config, and T3 Code, a terminal, and systemd each have a different environment. Writing the value works the same everywhere. Files with secrets are readable only by the user.
 - **Hooks in each harness's own format.** Events, tool names, and input differ too much to translate them reliably.
+- **A short summary before the first sync.** The first version printed every change in full. That was too long to read, and it hid the few files that would be replaced. The summary now shows those files and the programs that can run, and the details are one key away.
+- **No control characters in the preview.** Text from the config repo could contain terminal codes that hide a line or move the cursor. The preview replaces them, so that it always shows what will really be written.
 - **Codex hook approval stays with the user.** agentcfg could mark a hook as trusted, but that would switch off a safety check of Codex. `agentcfg doctor` asks Codex which hooks still need approval instead.
 
 ## Test your changes
 
-Run the linters and the tests. They need Rust, git, `ssh-keygen`, and `shellcheck`:
+Run the linters and the tests. They need Rust, git, `ssh-keygen`, `script`, and `shellcheck`:
 
 ```sh
 cargo fmt --check

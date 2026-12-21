@@ -1,12 +1,14 @@
 [package]
 name = "agentcfg"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.89"
 description = "Keep the global config of coding agents in sync from a git repo"
 repository = "https://github.com/JuanDelPueblo/agentcfg"
 
 [dependencies]
+anstream = "1"
+anstyle = "1"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 jiff = "0.2"

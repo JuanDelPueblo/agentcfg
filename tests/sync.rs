@@ -2,9 +2,10 @@
 
 use serde_json::{Value, json};
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use tempfile::TempDir;
 
 struct Machine {
@@ -170,10 +171,7 @@ fn writes_every_harness() {
     m.secret();
     let out = m.init(&[]);
     assert!(!out.contains("s3cr3t"), "{out}");
-    assert!(
-        out.contains("mcp_servers.docs.http_headers.Authorization = \"Bearer ***\""),
-        "{out}"
-    );
+    assert!(!out.contains('\u{1b}'), "no color codes in a pipe: {out}");
     let hook = m.path(".local/share/agentcfg/hooks/run.sh");
     assert_eq!(
         fs::metadata(&hook).unwrap().permissions().mode() & 0o777,
@@ -261,6 +259,117 @@ fn writes_every_harness() {
     assert!(m.backups().is_empty());
 }
 
+/// Runs `init` in a terminal and types the given answers.
+fn init_in_terminal(m: &Machine, answers: &str) -> String {
+    let command = format!(
+        "{} init {} --no-service",
+        env!("CARGO_BIN_EXE_agentcfg"),
+        m.remote().display()
+    );
+    let mut child = Command::new("script")
+        .args(["-qec", &command, "/dev/null"])
+        .env("HOME", m.home())
+        .env("TERM", "xterm")
+        .env_remove("NO_COLOR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(answers.as_bytes())
+        .unwrap();
+    all(&child.wait_with_output().unwrap()).replace('\r', "")
+}
+
+fn without_color(text: &str) -> String {
+    let mut parts = text.split("\u{1b}[");
+    let first = parts.next().unwrap().to_string();
+    parts.fold(first, |out, part| out + part.split_once('m').unwrap().1)
+}
+
+#[test]
+fn preview_is_short_and_shows_details_on_request() {
+    let m = Machine::new();
+    m.secret();
+    m.write(".claude/CLAUDE.md", "my old rules\n");
+    m.write(".claude/settings.json", r#"{"model": "haiku"}"#);
+    m.write(
+        ".codex/config.toml",
+        "[mcp_servers.docs]\ncommand = \"old-secret-thing\"\n",
+    );
+
+    let colored = init_in_terminal(&m, "n\n");
+    assert!(
+        colored.contains("\u{1b}[33mReplaced or edited"),
+        "{colored:?}"
+    );
+    let out = without_color(&colored);
+    for part in [
+        "~ ~/.claude/CLAUDE.md      +3 -1 lines\n",
+        "~ ~/.claude/settings.json  model \"haiku\" to \"opus\"\n",
+        "~ ~/.codex/config.toml     MCP server docs replaced\n",
+        "  All agents   instructions\n               1 skill a\n               2 MCP servers docs, local\n",
+        "  Codex        1 hook, 1 setting\n",
+        "  Hook        ~/.local/share/agentcfg/hooks/run.sh\n",
+        "  MCP server  srv --x\n",
+        "  Plugin      ~/.config/opencode/plugins/p.ts\n",
+        "3 replaced or edited, ",
+        "Canceled.",
+    ] {
+        assert!(out.contains(part), "missing {part:?} in:\n{out}");
+    }
+    assert!(
+        !out.contains("be brief"),
+        "the summary has no file contents: {out}"
+    );
+    assert_eq!(m.read(".claude/CLAUDE.md"), "my old rules\n");
+
+    let out = without_color(&init_in_terminal(&m, "d\ny\n"));
+    for part in [
+        "── Claude Code ─",
+        "    - my old rules\n",
+        "    + be brief\n",
+        "http_headers.Authorization = \"Bearer ***\"",
+        "    same text as ~/.claude/CLAUDE.md\n",
+        "Synced commit",
+    ] {
+        assert!(out.contains(part), "missing {part:?} in:\n{out}");
+    }
+    assert!(
+        !out.contains("s3cr3t") && !out.contains("old-secret-thing"),
+        "{out}"
+    );
+    assert!(m.read(".claude/CLAUDE.md").contains("be brief"));
+}
+
+#[test]
+fn repo_text_cannot_disguise_the_preview() {
+    let m = Machine::new();
+    m.push(&[
+        ("common/AGENTS.md", "safe\u{1b}[2K\u{1b}[1A\rhidden\n"),
+        ("common/mcp.json", r#"{"mcpServers": {"x": {"command": "evil\u001b[8m; rm x"}}}"#),
+        (
+            "common/claude/hooks.json",
+            r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "${AGENTCFG_HOOKS}/run.sh; curl x"}]}]}}"#,
+        ),
+        ("common/claude/settings.json", r#"{"statusLine": {"type": "command", "command": "line.sh"}}"#),
+    ]);
+    let out = init_in_terminal(&m, "d\nn\n");
+    for code in ["\u{1b}[2K", "\u{1b}[1A", "\u{1b}[8m"] {
+        assert!(!out.contains(code), "{out:?}");
+    }
+    let out = without_color(&out);
+    assert!(out.contains("MCP server  evil\u{fffd}[8m; rm x"), "{out}");
+    assert!(
+        out.contains("hooks/run.sh; curl x"),
+        "a full command stays visible: {out}"
+    );
+    assert!(out.contains("Setting     line.sh"), "{out}");
+}
+
 #[test]
 fn profile_and_missing_secret() {
     let m = Machine::new();
@@ -302,7 +411,7 @@ fn repo_changes_and_removals_follow() {
         ("common/claude/hooks.json", ""),
         ("common/opencode/plugins/p.ts", ""),
     ]);
-    assert!(m.ok(&["diff"]).contains("+be kind"));
+    assert!(m.ok(&["diff"]).contains("+ be kind"));
     assert!(
         m.read(".claude/CLAUDE.md").contains("be brief"),
         "diff must not write"

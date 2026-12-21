@@ -55,10 +55,10 @@ When both `common/` and the profile have the same item, agentcfg combines them:
    You'll see the files that changed:
 
    ```
-     Update ~/.claude/CLAUDE.md
-     Update ~/.codex/AGENTS.md
-     Update ~/.config/opencode/AGENTS.md
-     Update ~/.gemini/AGENTS.md
+     ~ Update ~/.claude/CLAUDE.md
+     ~ Update ~/.codex/AGENTS.md
+     ~ Update ~/.config/opencode/AGENTS.md
+     ~ Update ~/.gemini/AGENTS.md
    ```
 
 ## Add a skill

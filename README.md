@@ -14,7 +14,7 @@ You keep instructions, skills, MCP servers, hooks, and settings in one git repo.
    curl -fsSL https://raw.githubusercontent.com/JuanDelPueblo/agentcfg/main/install.sh | sh
    ```
 
-3. Connect the machine to your repo. agentcfg shows every change and asks before it writes anything:
+3. Connect the machine to your repo. agentcfg shows what it would change and asks before it writes anything:
 
    ```sh
    agentcfg init git@github.com:you/agent-config.git

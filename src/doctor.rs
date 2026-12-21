@@ -5,8 +5,10 @@ use crate::config::{Config, Harness, Paths};
 use crate::count;
 use crate::git::Repo;
 use crate::harness::Plan;
+use crate::preview::{BOLD, GREEN, RED, YELLOW, paint};
 use crate::secrets::Secrets;
 use crate::service::{SERVICE, TIMER, lingering, systemctl};
+use anstream::println;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -23,21 +25,21 @@ struct Report {
 
 impl Report {
     fn ok(&self, text: impl AsRef<str>) {
-        println!("  OK       {}", text.as_ref());
+        println!("  {}       {}", paint(GREEN, "OK"), text.as_ref());
     }
     fn warn(&self, text: impl AsRef<str>) {
-        println!("  Warning  {}", text.as_ref());
+        println!("  {}  {}", paint(YELLOW, "Warning"), text.as_ref());
     }
     fn fail(&mut self, text: impl AsRef<str>) {
         self.failed = true;
-        println!("  Error    {}", text.as_ref());
+        println!("  {}    {}", paint(RED, "Error"), text.as_ref());
     }
 }
 
 /// Returns false if something is broken.
 pub fn run(paths: &Paths) -> Result<bool> {
     let mut report = Report::default();
-    println!("Sync");
+    println!("{}", paint(BOLD, "Sync"));
     let config = match Config::load(paths) {
         Ok(config) => config,
         Err(e) => {
@@ -46,9 +48,9 @@ pub fn run(paths: &Paths) -> Result<bool> {
         }
     };
     check_sync(paths, &config, &mut report);
-    println!("Background sync");
+    println!("{}", paint(BOLD, "Background sync"));
     check_service(&mut report);
-    println!("Harnesses");
+    println!("{}", paint(BOLD, "Harnesses"));
     check_harnesses(paths, &config, &mut report)?;
     Ok(!report.failed)
 }

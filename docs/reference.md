@@ -6,12 +6,14 @@
 |---|---|
 | `agentcfg init <git-url>` | Sets up the machine, syncs it, and turns on background sync |
 | `agentcfg sync` | Syncs now |
-| `agentcfg diff` | Shows what the next sync would change |
+| `agentcfg diff` | Shows every change that the next sync would make |
 | `agentcfg status` | Shows the last synced commit, warnings, and local edits |
 | `agentcfg doctor` | Finds problems with git, background sync, and each harness |
 | `agentcfg install-service` | Turns on background sync, or updates it after you change `interval` |
 
 Run `agentcfg init --help` to see the options of `init`.
+
+In the output, `+` marks something new, `~` marks something that changes, and `-` marks something that is removed. The output has colors in a terminal. To turn them off, set the environment variable `NO_COLOR=1`.
 
 To read the log of background sync, run:
 

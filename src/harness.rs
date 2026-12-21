@@ -23,6 +23,25 @@ pub struct Keys {
     pub private: bool,
 }
 
+/// What a planned path is for, so that the preview can name it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
+    Instructions,
+    Skill(String),
+    /// The generated Claude Code plugin, which holds MCP servers and hooks.
+    ClaudePlugin,
+    Hooks,
+    HookScripts,
+    Plugin,
+    Settings,
+}
+
+#[derive(Clone, Debug)]
+pub struct Label {
+    pub agents: Vec<Harness>,
+    pub kind: Kind,
+}
+
 #[derive(Default, Debug)]
 pub struct Plan {
     /// The files that agentcfg owns as a whole.
@@ -30,6 +49,8 @@ pub struct Plan {
     /// The folders that agentcfg owns as a whole, such as one skill.
     pub folders: BTreeSet<PathBuf>,
     pub shared: BTreeMap<PathBuf, Keys>,
+    /// Labels for files and folders. A label on a folder applies to everything inside it.
+    pub labels: BTreeMap<PathBuf, Label>,
     pub warnings: Vec<String>,
 }
 
@@ -56,6 +77,7 @@ impl Plan {
         let skills = source.skills()?;
         if !config.harnesses.is_empty() {
             plan.folder(&paths.hooks(), source.tree("hooks")?);
+            plan.label(&paths.hooks(), &config.harnesses, Kind::HookScripts);
         }
 
         if config.has(Harness::Claude) {
@@ -64,11 +86,14 @@ impl Plan {
             let hooks = hooks.map(|h| fill_hooks(h, paths));
             for home in &config.homes.claude {
                 let home = paths.expand(home)?;
-                plan.instructions(&source, "claude", home.join("CLAUDE.md"))?;
-                plan.skills(&skills, &home.join("skills"));
+                plan.instructions(&source, Harness::Claude, "claude", home.join("CLAUDE.md"))?;
+                plan.skills(&skills, &home.join("skills"), &[Harness::Claude]);
                 let plugin = claude_plugin(&servers, hooks.as_ref())?;
-                plan.folder(&home.join("skills").join(PLUGIN), plugin);
+                let folder = home.join("skills").join(PLUGIN);
+                plan.folder(&folder, plugin);
+                plan.label(&folder, &[Harness::Claude], Kind::ClaudePlugin);
                 let file = home.join("settings.json");
+                plan.label(&file, &[Harness::Claude], Kind::Settings);
                 plan.share(file, Format::Json, settings.clone(), &[], false)?;
             }
         }
@@ -83,8 +108,10 @@ impl Plan {
             let hooks = source.event_hooks("codex/hooks.json")?;
             for home in &config.homes.codex {
                 let home = paths.expand(home)?;
-                plan.instructions(&source, "codex", home.join("AGENTS.md"))?;
+                plan.instructions(&source, Harness::Codex, "codex", home.join("AGENTS.md"))?;
                 let file = home.join("config.toml");
+                plan.label(&file, &[Harness::Codex], Kind::Settings);
+                plan.label(&home.join("hooks.json"), &[Harness::Codex], Kind::Hooks);
                 plan.share(file, Format::Toml, all.clone(), &["mcp_servers"], true)?;
                 if let Some(hooks) = &hooks {
                     let hooks = fill_hooks(hooks.clone(), paths);
@@ -96,9 +123,23 @@ impl Plan {
 
         if config.has(Harness::Antigravity) {
             let gemini = paths.home.join(".gemini");
-            plan.instructions(&source, "antigravity", gemini.join("AGENTS.md"))?;
+            plan.instructions(
+                &source,
+                Harness::Antigravity,
+                "antigravity",
+                gemini.join("AGENTS.md"),
+            )?;
             // T3 Code gives Antigravity its own profile and adds only this skills folder to it.
-            plan.skills(&skills, &gemini.join("config/skills"));
+            let agent = [Harness::Antigravity];
+            plan.skills(&skills, &gemini.join("config/skills"), &agent);
+            plan.label(
+                &gemini.join("config/mcp_config.json"),
+                &agent,
+                Kind::Settings,
+            );
+            plan.label(&gemini.join("config/hooks.json"), &agent, Kind::Hooks);
+            let settings = gemini.join("antigravity-cli/settings.json");
+            plan.label(&settings, &agent, Kind::Settings);
             plan.share(
                 gemini.join("config/mcp_config.json"),
                 Format::Json,
@@ -121,7 +162,12 @@ impl Plan {
 
         if config.has(Harness::Opencode) {
             let home = paths.expand(&config.homes.opencode)?;
-            plan.instructions(&source, "opencode", home.join("AGENTS.md"))?;
+            plan.instructions(
+                &source,
+                Harness::Opencode,
+                "opencode",
+                home.join("AGENTS.md"),
+            )?;
             let mut all = json!({ "mcp": { "servers": map_servers(&servers, opencode_server) } });
             merge(&mut all, source.settings("opencode/opencode.json")?);
             plan.drop_partial_servers(all.pointer_mut("/mcp/servers"), &known);
@@ -131,6 +177,8 @@ impl Plan {
             } else {
                 home.join("opencode.json")
             };
+            plan.label(&file, &[Harness::Opencode], Kind::Settings);
+            plan.label(&home.join("plugins"), &[Harness::Opencode], Kind::Plugin);
             plan.share(file, Format::Json, all, &["mcp", "servers"], true)?;
             for (name, file) in source.tree("opencode/plugins")? {
                 plan.files.insert(home.join("plugins").join(name), file);
@@ -138,8 +186,10 @@ impl Plan {
         }
 
         // Codex and OpenCode both read this skills folder.
-        if config.has(Harness::Codex) || config.has(Harness::Opencode) {
-            plan.skills(&skills, &paths.home.join(".agents/skills"));
+        let readers = [Harness::Codex, Harness::Opencode];
+        let readers: Vec<Harness> = readers.into_iter().filter(|h| config.has(*h)).collect();
+        if !readers.is_empty() {
+            plan.skills(&skills, &paths.home.join(".agents/skills"), &readers);
         }
         Ok(plan)
     }
@@ -161,6 +211,12 @@ impl Plan {
         });
     }
 
+    fn label(&mut self, path: &Path, agents: &[Harness], kind: Kind) {
+        let agents = agents.to_vec();
+        self.labels
+            .insert(path.to_path_buf(), Label { agents, kind });
+    }
+
     fn folder(&mut self, root: &Path, tree: Tree) {
         if tree.is_empty() {
             return;
@@ -171,14 +227,22 @@ impl Plan {
         }
     }
 
-    fn skills(&mut self, skills: &BTreeMap<String, Tree>, dir: &Path) {
+    fn skills(&mut self, skills: &BTreeMap<String, Tree>, dir: &Path, agents: &[Harness]) {
         for (name, tree) in skills {
+            self.label(&dir.join(name), agents, Kind::Skill(name.clone()));
             self.folder(&dir.join(name), tree.clone());
         }
     }
 
-    fn instructions(&mut self, source: &Source, harness: &str, file: PathBuf) -> Result<()> {
-        if let Some(text) = source.instructions(harness)? {
+    fn instructions(
+        &mut self,
+        source: &Source,
+        agent: Harness,
+        folder: &str,
+        file: PathBuf,
+    ) -> Result<()> {
+        self.label(&file, &[agent], Kind::Instructions);
+        if let Some(text) = source.instructions(folder)? {
             let bytes = text.into_bytes();
             self.files.insert(file, File { bytes, mode: 0o644 });
         }

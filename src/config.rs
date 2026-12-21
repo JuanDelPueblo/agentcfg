@@ -13,6 +13,17 @@ pub enum Harness {
     Opencode,
 }
 
+impl Harness {
+    pub fn name(self) -> &'static str {
+        match self {
+            Harness::Claude => "Claude Code",
+            Harness::Codex => "Codex",
+            Harness::Antigravity => "Antigravity",
+            Harness::Opencode => "OpenCode",
+        }
+    }
+}
+
 pub const ALL_HARNESSES: [Harness; 4] = [
     Harness::Claude,
     Harness::Codex,

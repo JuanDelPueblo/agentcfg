@@ -3,7 +3,6 @@
 use crate::config::Paths;
 use crate::doc::{Doc, Format, KeyPath};
 use crate::harness::{Keys, Plan};
-use crate::secrets::Secrets;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -77,10 +76,10 @@ pub enum Why {
 
 #[derive(Debug)]
 pub struct KeyChange {
-    key: KeyPath,
-    why: Why,
-    old: Option<Value>,
-    new: Option<Value>,
+    pub key: KeyPath,
+    pub why: Why,
+    pub old: Option<Value>,
+    pub new: Option<Value>,
 }
 
 #[derive(Debug)]
@@ -114,7 +113,7 @@ pub enum Change {
 }
 
 impl Change {
-    fn path(&self) -> &Path {
+    pub fn path(&self) -> &Path {
         match self {
             Change::MoveAside { path }
             | Change::Remove { path, .. }
@@ -140,79 +139,6 @@ impl Change {
             _ => Vec::new(),
         }
     }
-
-    pub fn summary(&self, paths: &Paths) -> String {
-        let (verb, note) = match self {
-            Change::MoveAside { .. } => ("Replace", " (current one backed up)"),
-            Change::Remove { edited: true, .. } => ("Remove", " (local edit backed up)"),
-            Change::Remove { .. } => ("Remove", ""),
-            Change::Write { why, .. } => match why {
-                Why::New => ("Create", ""),
-                Why::LocalEdit => ("Restore", " (local edit backed up)"),
-                Why::Replace => ("Replace", " (current one backed up)"),
-                _ => ("Update", ""),
-            },
-            Change::Edit { old: None, .. } => ("Create", ""),
-            Change::Edit { .. } => ("Edit", ""),
-        };
-        format!("{verb} {}{note}", paths.show(self.path()))
-    }
-
-    /// Describes the change in full, without secrets.
-    pub fn details(&self, secrets: &Secrets) -> String {
-        match self {
-            Change::MoveAside { .. } | Change::Remove { .. } => String::new(),
-            Change::Write {
-                old, new, private, ..
-            } => {
-                // The old text can hold a secret that is no longer in `secrets.env`.
-                let old = old.as_deref().filter(|_| !private).unwrap_or_default();
-                let (Ok(old), Ok(new)) = (std::str::from_utf8(old), std::str::from_utf8(new))
-                else {
-                    return "    Not a text file\n".into();
-                };
-                let diff = similar::TextDiff::from_lines(old, new);
-                let mut out = String::new();
-                for hunk in diff.unified_diff().context_radius(2).iter_hunks() {
-                    for line in hunk.to_string().lines() {
-                        out += &format!("    {line}\n");
-                    }
-                }
-                secrets.redact(&out)
-            }
-            Change::Edit { keys, .. } => {
-                let mut out = String::new();
-                for change in keys {
-                    let key = change.key.join(".");
-                    let new = change.new.iter().map(|v| secrets.redact(&v.to_string()));
-                    let new: String = new.collect();
-                    let old = match &change.old {
-                        // The old value can be a secret that someone typed into the file.
-                        Some(_) if is_sensitive(&change.key) => "(hidden)".to_string(),
-                        Some(old) => secrets.redact(&old.to_string()),
-                        None => String::new(),
-                    };
-                    out += &match (&change.old, &change.new) {
-                        (None, _) => format!("    + {key} = {new}\n"),
-                        (Some(_), None) => format!("    - {key}\n"),
-                        _ => format!("    ~ {key} = {new} (was {old})\n"),
-                    };
-                }
-                out
-            }
-        }
-    }
-}
-
-fn is_sensitive(key: &[String]) -> bool {
-    key.iter().any(|part| {
-        let part = part.to_ascii_lowercase();
-        [
-            "mcp", "env", "header", "token", "key", "secret", "password", "auth",
-        ]
-        .iter()
-        .any(|word| part.contains(word))
-    })
 }
 
 pub struct Outcome {

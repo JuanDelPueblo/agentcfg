@@ -108,30 +108,49 @@ agentcfg runs in the background, where it can't type a passphrase for you. A dep
    agentcfg init git@github.com:you/agent-config.git --profile server --ssh-key ~/.ssh/agentcfg
    ```
 
-   You'll see a list of every file that agentcfg wants to change. It ends like this:
+   You'll see a summary like this:
 
    ```
-     Create ~/.gemini/config/mcp_config.json
-       + mcpServers.context7.serverUrl = "https://mcp.context7.com/mcp"
+   agentcfg will change this machine
+   Commit a463c543  ·  Profile server
+
+   Replaced or edited  a backup is kept in ~/.local/state/agentcfg/backups
+     ~ ~/.claude/CLAUDE.md      +7 -3 lines
+     ~ ~/.claude/settings.json  cleanupPeriodDays 30 to 60
+
+   New
+     All agents   instructions
+                  1 skill commit-message
+                  1 MCP server context7
+     Claude Code  1 hook
+     Codex        1 hook
+     Antigravity  1 hook
+     OpenCode     1 setting
+
+   Runs programs on this machine
+     Hook        ~/.local/share/agentcfg/hooks/log-session.sh
+
    Warning: Skipped the MCP server `github`. Set GITHUB_TOKEN in ~/.config/agentcfg/secrets.env.
 
-   Apply these changes? [y/N]
+   2 replaced or edited, 15 new. Apply these changes? [y]es  [n]o  [d]etails
    ```
 
-2. Read the list, then type `y` and press Enter. agentcfg backs up the files that it replaces in `~/.local/state/agentcfg/backups`. You'll see:
+2. Check the summary. **Replaced or edited** lists the files of yours that would change. **Runs programs on this machine** lists the commands that agents would start. To read every change in full, type `d` and press Enter.
+
+3. Type `y` and press Enter. You'll see:
 
    ```
    Synced commit a463c543. Settings are in ~/.config/agentcfg/config.toml.
    Background sync runs every 5min.
    ```
 
-3. On a server, keep background sync running after you log out:
+4. On a server, keep background sync running after you log out:
 
    ```sh
    sudo loginctl enable-linger "$(id -un)"
    ```
 
-4. Check that everything works:
+5. Check that everything works:
 
    ```sh
    agentcfg doctor
