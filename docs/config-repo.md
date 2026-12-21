@@ -178,8 +178,16 @@ A hook is a command that a harness runs at a certain moment, such as the start o
 
 Two harnesses work differently:
 
-- **Antigravity** runs your hooks in its own app and command-line program, but not inside T3 Code. T3 Code gives Antigravity a separate profile that leaves out global hooks.
+- **Antigravity** runs the hooks from your config repo in its own app and command-line program. They don't run inside T3 Code by default, because T3 Code gives Antigravity a separate profile without your global `hooks.json`. Hooks in a project's own `.agents/hooks.json` file do run inside T3 Code, so put a hook there if a project depends on it.
 - **OpenCode** has no hooks file. Put a plugin in `common/opencode/plugins/` instead.
+
+To block a tool call in Antigravity, a `PreToolUse` hook must exit with code 0 and print a decision:
+
+```json
+{ "decision": "deny", "reason": "This file is generated." }
+```
+
+The tools that change files are named `write_file` and `edit_file`. The hook receives the path of the file in `toolCall.args.Path`.
 
 ## Troubleshooting
 
@@ -205,7 +213,7 @@ Claude Code uses a longer name for the tools of synced servers. In a permission 
 
 **T3 Code stopped using Antigravity for titles and commit messages**
 
-T3 Code does this when Antigravity has global MCP servers. It uses another provider for these texts instead.
+T3 Code does this when its Antigravity profile has an MCP server or a hook. Your global MCP servers are part of that profile. T3 Code uses another provider for these texts instead.
 
 ## Next steps
 
