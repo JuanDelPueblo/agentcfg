@@ -1,0 +1,9 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [{ "type": "command", "command": "${AGENTCFG_HOOKS}/log-session.sh codex" }]
+      }
+    ]
+  }
+}

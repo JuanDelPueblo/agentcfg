@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # Harness config formats change often, so test the newest CLIs weekly.
+    - cron: "17 5 * * 1"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: shellcheck install.sh tests/*.sh examples/config-repo/common/hooks/*.sh
+
+  build:
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-latest }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+      NAME: agentcfg-${{ matrix.arch }}-linux
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --target "$TARGET" && rustup default stable
+      - run: cargo build --locked --release --target "$TARGET"
+      - run: |
+          mkdir dist
+          cp "target/$TARGET/release/agentcfg" "dist/$NAME"
+          cd dist
+          sha256sum "$NAME" > "$NAME.sha256"
+          file "$NAME" | grep -E 'static(ally|-pie) linked'
+          "./$NAME" --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.NAME }}
+          path: dist/
+          if-no-files-found: error
+
+  harnesses:
+    name: real harness CLIs
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: agentcfg-x86_64-linux, path: dist }
+      - name: Install the newest CLIs
+        run: |
+          npm install --global @anthropic-ai/claude-code @openai/codex @opencode/cli
+          curl -fsSL https://antigravity.google/cli/install.sh | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - run: chmod +x dist/agentcfg-x86_64-linux && tests/harnesses.sh dist/agentcfg-x86_64-linux
+
+  systemd:
+    name: systemd user timer
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: agentcfg-x86_64-linux, path: dist }
+      - run: |
+          sudo loginctl enable-linger "$(id -un)"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          for _ in $(seq 20); do [ -S "$XDG_RUNTIME_DIR/bus" ] && break; sleep 0.5; done
+          chmod +x dist/agentcfg-x86_64-linux
+          tests/systemd.sh dist/agentcfg-x86_64-linux
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, build, harnesses, systemd]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { path: dist, merge-multiple: true }
+      - name: The tag must match Cargo.toml
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

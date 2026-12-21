@@ -1,0 +1,7 @@
+{
+  "log-session": {
+    "SessionStart": [
+      { "type": "command", "command": "${AGENTCFG_HOOKS}/log-session.sh antigravity" }
+    ]
+  }
+}
