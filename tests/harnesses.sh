@@ -91,7 +91,7 @@ done
 wait
 {
   out=$("$agentcfg" doctor 2>&1 || true)
-  check "doctor finds every harness" 'Found `agy`' "$out"
+  check "doctor finds every harness" "Found \`agy\`" "$out"
   check "doctor reports unapproved codex hooks" "Codex is skipping 1 new or changed hook" "$out"
   check "running the harnesses caused no drift" "Files match the last synced commit" "$out"
 } >"$work/doctor.log"

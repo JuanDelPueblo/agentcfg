@@ -37,12 +37,13 @@ Skills and MCP servers are owned as a whole. When the repo removes a server, age
 
 ## Test your changes
 
-Run the linter and the tests. They need Rust, git, and `ssh-keygen`:
+Run the linters and the tests. They need Rust, git, `ssh-keygen`, and `shellcheck`:
 
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+shellcheck install.sh tests/*.sh examples/config-repo/common/hooks/*.sh
 ```
 
 `tests/sync.rs` runs the real program against a temporary home folder and a local git repo.

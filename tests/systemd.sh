@@ -14,7 +14,7 @@ cp -R "$root/examples/config-repo/." "$repo"
 git -C "$repo" init -q
 commit first
 "$agentcfg" init "$repo" --profile server --yes
-grep -q 'headless server' ~/.claude/CLAUDE.md
+grep -q 'server without a screen' ~/.claude/CLAUDE.md
 systemd-analyze --user verify ~/.config/systemd/user/agentcfg.{service,timer}
 
 # The interval is a setting, and installing the service again applies it.
