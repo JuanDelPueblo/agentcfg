@@ -60,6 +60,19 @@ impl State {
     pub fn manages(&self, path: &Path) -> bool {
         self.files.contains_key(path)
     }
+
+    /// Records the current content of a file or folder as synced, because it was just uploaded. A
+    /// small difference in layout then counts as an update and not as a local edit.
+    pub fn accept(&mut self, path: &Path, files: &[PathBuf]) {
+        if path.is_dir() {
+            self.folders.insert(path.to_path_buf());
+        }
+        for file in files {
+            if let Ok(bytes) = fs::read(file) {
+                self.files.insert(file.clone(), sha(&bytes));
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -141,8 +154,41 @@ impl Change {
     }
 }
 
+/// Something that was edited on this machine and that the repo has not changed since. A sync leaves
+/// it alone, so that it can be uploaded.
+#[derive(Debug)]
+pub struct Kept {
+    pub path: PathBuf,
+    pub edit: KeptEdit,
+}
+
+#[derive(Debug)]
+pub enum KeptEdit {
+    File {
+        synced: Vec<u8>,
+        current: Vec<u8>,
+        private: bool,
+    },
+    /// The keys of a shared file. `old` is the synced value and `new` is the value on this machine.
+    Keys(Vec<KeyChange>),
+}
+
+impl Kept {
+    pub fn names(&self, paths: &Paths) -> Vec<String> {
+        let path = paths.show(&self.path);
+        match &self.edit {
+            KeptEdit::File { .. } => vec![path],
+            KeptEdit::Keys(keys) => {
+                let name = |k: &KeyChange| format!("{path}: {}", k.key.join("."));
+                keys.iter().map(name).collect()
+            }
+        }
+    }
+}
+
 pub struct Outcome {
     pub changes: Vec<Change>,
+    pub kept: Vec<Kept>,
     /// The files that could not be handled. The other files still sync.
     pub problems: Vec<(PathBuf, String)>,
 }
@@ -151,13 +197,27 @@ pub struct Outcome {
 pub fn compare(plan: &Plan, state: &State) -> Outcome {
     let mut out = Outcome {
         changes: Vec::new(),
+        kept: Vec::new(),
         problems: Vec::new(),
+    };
+    // Whether the repo still wants what agentcfg wrote last time.
+    let same_in_repo = |path: &PathBuf, bytes: &[u8]| {
+        state
+            .files
+            .get(path)
+            .is_some_and(|hash| *hash == sha(bytes))
     };
     let mut moved = Vec::new();
     for root in &plan.folders {
         let in_the_way = match fs::symlink_metadata(root) {
             Err(_) => false,
-            Ok(meta) if !meta.is_dir() => true,
+            // Someone may have linked a synced skill to a folder where they work on it.
+            Ok(meta) if !meta.is_dir() => {
+                let mut files = plan.files.iter().filter(|(path, _)| path.starts_with(root));
+                !(root.is_dir()
+                    && state.folders.contains(root)
+                    && files.all(|(path, file)| same_in_repo(path, &file.bytes)))
+            }
             Ok(_) => !state.folders.contains(root) && !same_folder(root, plan),
         };
         if in_the_way {
@@ -212,6 +272,18 @@ pub fn compare(plan: &Plan, state: &State) -> Outcome {
             (Some((bytes, meta)), Some(hash)) => {
                 if &sha(bytes) == hash && !meta.is_symlink() {
                     Why::Update
+                } else if same_in_repo(path, &file.bytes) {
+                    if *bytes != file.bytes {
+                        out.kept.push(Kept {
+                            path: path.clone(),
+                            edit: KeptEdit::File {
+                                synced: file.bytes.clone(),
+                                current: bytes.clone(),
+                                private: file.mode == 0o600,
+                            },
+                        });
+                    }
+                    continue;
                 } else {
                     Why::LocalEdit
                 }
@@ -231,7 +303,13 @@ pub fn compare(plan: &Plan, state: &State) -> Outcome {
     let shared: BTreeSet<&PathBuf> = plan.shared.keys().chain(state.shared.keys()).collect();
     for path in shared {
         match compare_shared(path, plan.shared.get(path), state.shared.get(path)) {
-            Ok(change) => out.changes.extend(change),
+            Ok((change, kept)) => {
+                out.changes.extend(change);
+                if !kept.is_empty() {
+                    let (path, edit) = (path.clone(), KeptEdit::Keys(kept));
+                    out.kept.push(Kept { path, edit });
+                }
+            }
             Err(e) => out.problems.push((path.clone(), format!("{e:#}"))),
         }
     }
@@ -242,9 +320,9 @@ fn compare_shared(
     path: &Path,
     want: Option<&Keys>,
     had: Option<&SharedState>,
-) -> Result<Option<Change>> {
+) -> Result<(Option<Change>, Vec<KeyChange>)> {
     let Some(format) = want.map(|w| w.format).or(had.map(|h| h.format)) else {
-        return Ok(None);
+        return Ok((None, Vec::new()));
     };
     // Writes go through a link, so a file kept in a dotfiles repo stays linked.
     let target = match fs::symlink_metadata(path) {
@@ -254,7 +332,7 @@ fn compare_shared(
     };
     let current = read(&target)?;
     if current.is_none() && want.is_none() {
-        return Ok(None);
+        return Ok((None, Vec::new()));
     }
     let text = match &current {
         Some((bytes, _)) => std::str::from_utf8(bytes).context("Couldn't read it as text")?,
@@ -271,14 +349,57 @@ fn compare_shared(
         .unwrap_or_default();
     let had_tables = had.map_or(&no_tables, |h| &h.tables);
     let mut keys = Vec::new();
+    let mut kept = Vec::new();
+    // Whether the user's own values are about to be replaced, so that the file needs a backup.
+    let mut replaced = false;
+    let edited = |doc: &Doc, table: &KeyPath| {
+        let mut owned = had_values.iter().filter(|(key, _)| key.starts_with(table));
+        owned.any(|(key, hash)| doc.get(key).is_none_or(|value| sha_value(&value) != **hash))
+    };
 
     for table in had_tables.difference(tables) {
         if let Some(old) = doc.get(table) {
+            replaced |= edited(&doc, table);
             doc.remove(table);
             keys.push(KeyChange {
                 key: table.clone(),
                 why: Why::Remove,
                 old: Some(old),
+                new: None,
+            });
+        }
+    }
+    // A table is kept or replaced as a whole. A mix of two versions of an MCP server could have both
+    // a command and a URL, which Codex refuses.
+    for table in tables.intersection(had_tables) {
+        let Some(current) = doc.get(table) else {
+            continue; // Deleted tables come back.
+        };
+        if !edited(&doc, table) {
+            continue;
+        }
+        let wanted = values.iter().filter(|(key, _)| key.starts_with(table));
+        let wanted: Vec<_> = wanted.map(|(key, value)| (key, sha_value(value))).collect();
+        let before = had_values.iter().filter(|(key, _)| key.starts_with(table));
+        if before.map(|(key, hash)| (*key, (*hash).clone())).eq(wanted) {
+            let synced = values.iter().filter(|(key, _)| key.starts_with(table));
+            let mut old = Value::Object(serde_json::Map::new());
+            for (key, value) in synced {
+                crate::doc::merge(&mut old, nest(&key[table.len()..], value.clone()));
+            }
+            kept.push(KeyChange {
+                key: table.clone(),
+                why: Why::LocalEdit,
+                old: Some(old),
+                new: Some(current),
+            });
+        } else {
+            replaced = true;
+            doc.remove(table);
+            keys.push(KeyChange {
+                key: table.clone(),
+                why: Why::LocalEdit,
+                old: Some(current),
                 new: None,
             });
         }
@@ -299,7 +420,6 @@ fn compare_shared(
             });
         }
     }
-    let mut replaced = false;
     for table in tables.difference(had_tables) {
         let Some(old) = doc.get(table) else { continue };
         let on_disk = crate::doc::leaves(&nest(table, old.clone()));
@@ -317,19 +437,40 @@ fn compare_shared(
             });
         }
     }
+    let mut kept_keys: BTreeSet<&KeyPath> = BTreeSet::new();
     for (key, value) in values {
         let old = doc.get(key);
         if old.as_ref() == Some(value) {
             continue;
         }
+        if kept.iter().any(|k| key.starts_with(&k.key)) {
+            kept_keys.insert(key);
+            continue;
+        }
+        if let (Some(current), Some(hash)) = (&old, had_values.get(key))
+            && sha_value(value) == **hash
+        {
+            kept_keys.insert(key);
+            kept.push(KeyChange {
+                key: key.clone(),
+                why: Why::LocalEdit,
+                old: Some(value.clone()),
+                new: Some(current.clone()),
+            });
+            continue;
+        }
+        let in_replaced_table = keys.iter().any(|k: &KeyChange| {
+            k.why == Why::LocalEdit && k.new.is_none() && key.starts_with(&k.key)
+        });
         let why = match (&old, had_values.get(key)) {
             (None, None) => Why::New,
+            (None, Some(_)) if in_replaced_table => Why::Update,
             (None, Some(_)) => Why::LocalEdit,
             (Some(old), Some(hash)) if sha_value(old) == **hash => Why::Update,
             (Some(_), Some(_)) => Why::LocalEdit,
             (Some(_), None) => Why::Replace,
         };
-        replaced |= why == Why::Replace;
+        replaced |= matches!(why, Why::Replace | Why::LocalEdit) && old.is_some();
         doc.set(key, value)?;
         keys.push(KeyChange {
             key: key.clone(),
@@ -346,8 +487,8 @@ fn compare_shared(
     if want.is_some_and(|w| w.private) {
         mode &= 0o600;
     }
-    if keys.is_empty() && on_disk == Some(mode) {
-        return Ok(None);
+    if keys.is_empty() && (on_disk == Some(mode) || on_disk.is_none()) {
+        return Ok((None, kept));
     }
     let new = if keys.is_empty() {
         text.to_string()
@@ -358,11 +499,11 @@ fn compare_shared(
     let check = Doc::parse(format, &new).context("Couldn't edit it without breaking the syntax")?;
     if values
         .iter()
-        .any(|(key, value)| check.get(key).as_ref() != Some(value))
+        .any(|(key, value)| !kept_keys.contains(key) && check.get(key).as_ref() != Some(value))
     {
         bail!("Couldn't add the new values to it. Move the file away and sync again.");
     }
-    Ok(Some(Change::Edit {
+    let change = Change::Edit {
         path: path.to_path_buf(),
         target,
         keys,
@@ -370,7 +511,8 @@ fn compare_shared(
         old: current.map(|(bytes, _)| bytes),
         new: new.into_bytes(),
         mode,
-    }))
+    };
+    Ok((Some(change), kept))
 }
 
 fn nest(path: &[String], value: Value) -> Value {

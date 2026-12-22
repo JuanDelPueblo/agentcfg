@@ -27,7 +27,7 @@ pub fn paint(style: Style, text: impl AsRef<str>) -> String {
 
 /// Replaces characters that could move the cursor, hide text, or reorder it. Text from a file must
 /// not be able to disguise what the preview shows.
-fn clean(text: &str) -> String {
+pub fn clean(text: &str) -> String {
     text.chars()
         .map(|c| match c {
             '\t' => c,
@@ -663,32 +663,7 @@ impl<'a> Preview<'a> {
             *out += &format!("    {}\n", paint(DIM, "Only the permissions change"));
             return;
         }
-        let diff = similar::TextDiff::from_lines(old, new);
-        for (index, hunk) in diff
-            .unified_diff()
-            .context_radius(2)
-            .iter_hunks()
-            .enumerate()
-        {
-            if index > 0 {
-                *out += &format!("    {}\n", paint(DIM, "..."));
-            }
-            for change in hunk.iter_changes() {
-                let text = self
-                    .secrets
-                    .redact(change.value().trim_end_matches(['\n', '\r']));
-                let text = clean(&text);
-                *out += &match change.tag() {
-                    similar::ChangeTag::Insert => {
-                        format!("    {}\n", paint(GREEN, format!("+ {text}")))
-                    }
-                    similar::ChangeTag::Delete => {
-                        format!("    {}\n", paint(RED, format!("- {text}")))
-                    }
-                    similar::ChangeTag::Equal => format!("      {text}\n"),
-                };
-            }
-        }
+        *out += &text_diff(old, new, self.secrets);
     }
 
     fn key_details(&self, out: &mut String, change: &Change, keys: &[KeyChange]) {
@@ -774,7 +749,34 @@ fn server_note(name: &str, status: Status) -> String {
     format!("MCP server {} {}", clean(name), paint(DIM, what))
 }
 
-fn line_counts(old: &[u8], new: &[u8]) -> String {
+/// Shows the changed lines of a text with some lines around them, without secrets.
+pub fn text_diff(old: &str, new: &str, secrets: &Secrets) -> String {
+    let mut out = String::new();
+    let diff = similar::TextDiff::from_lines(old, new);
+    for (index, hunk) in diff
+        .unified_diff()
+        .context_radius(2)
+        .iter_hunks()
+        .enumerate()
+    {
+        if index > 0 {
+            out += &format!("    {}\n", paint(DIM, "..."));
+        }
+        for change in hunk.iter_changes() {
+            let text = clean(&secrets.redact(change.value().trim_end_matches(['\n', '\r'])));
+            out += &match change.tag() {
+                similar::ChangeTag::Insert => {
+                    format!("    {}\n", paint(GREEN, format!("+ {text}")))
+                }
+                similar::ChangeTag::Delete => format!("    {}\n", paint(RED, format!("- {text}"))),
+                similar::ChangeTag::Equal => format!("      {text}\n"),
+            };
+        }
+    }
+    out
+}
+
+pub fn line_counts(old: &[u8], new: &[u8]) -> String {
     let (Ok(old), Ok(new)) = (std::str::from_utf8(old), std::str::from_utf8(new)) else {
         return paint(DIM, "not a text file");
     };

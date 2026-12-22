@@ -256,6 +256,7 @@ fn sync_locked(paths: &Paths, config: &Config, state: &mut State) -> Result<bool
         println!("Up to date with commit {}", &commit[..8]);
     }
     print_changes(paths, &outcome);
+    print_kept(&outcome);
     print_warnings(&plan.warnings);
     finish(paths, &repo, &commit, &plan, &mut outcome, state, error)
 }
@@ -336,6 +337,7 @@ fn diff(paths: &Paths) -> Result<bool> {
         let preview = Preview::new(paths, &secrets, &plan, &config.harnesses, &outcome);
         println!("{}\n{}", preview.details(), preview.totals());
     }
+    print_kept(&outcome);
     print_warnings(&plan.warnings);
     for (path, problem) in &outcome.problems {
         eprintln!("{} {}: {problem}", paint(RED, "Error:"), paths.show(path));
@@ -386,6 +388,12 @@ fn status(paths: &Paths) -> Result<bool> {
         println!("\nChanged on this machine. The next sync will:");
         print_changes(paths, &outcome);
     }
+    if !outcome.kept.is_empty() {
+        println!("\nEdited on this machine. Run `agentcfg upload` to share it:");
+        for name in outcome.kept.iter().flat_map(|kept| kept.names(paths)) {
+            println!("  {} {}", paint(YELLOW, "~"), preview::clean(&name));
+        }
+    }
     if !state.overwritten.is_empty() {
         println!("\nLocal edits that were replaced:");
         for edit in &state.overwritten {
@@ -398,6 +406,13 @@ fn status(paths: &Paths) -> Result<bool> {
 fn print_changes(paths: &Paths, outcome: &Outcome) {
     for change in &outcome.changes {
         println!("  {}", preview::line(change, paths));
+    }
+}
+
+fn print_kept(outcome: &Outcome) {
+    if !outcome.kept.is_empty() {
+        let edits = count(outcome.kept.len() as i64, "local edit");
+        println!("Kept {edits}. Run `agentcfg upload` to share them with your other machines.");
     }
 }
 

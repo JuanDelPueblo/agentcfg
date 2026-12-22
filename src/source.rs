@@ -8,6 +8,9 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+/// The first line of every synced instructions file.
+pub const HEADER: &str = "<!-- agentcfg syncs this file. To share an edit with your other machines, run `agentcfg upload`. -->";
+
 /// Everything a layer may contain. Anything else is probably a typo.
 const KNOWN: &[(&str, &[&str])] = &[
     ("AGENTS.md", &[]),
@@ -88,13 +91,15 @@ impl Source {
         for layer in &self.layers {
             let file = layer.join(rel);
             if std::fs::symlink_metadata(&file).is_ok() {
-                let bytes = self.read_file(&file)?.bytes;
-                let text = String::from_utf8(bytes)
-                    .with_context(|| format!("Couldn't read {} as text", self.show(&file)))?;
-                out.push(text);
+                out.push(self.read_text(&file)?);
             }
         }
         Ok(out)
+    }
+
+    fn read_text(&self, file: &Path) -> Result<String> {
+        String::from_utf8(self.read_file(file)?.bytes)
+            .with_context(|| format!("Couldn't read {} as text", self.show(file)))
     }
 
     fn parse(&self, rel: &str) -> Result<Vec<Value>> {
@@ -155,19 +160,39 @@ impl Source {
 
     /// Joins the global instructions and the harness's own addition, each from every layer.
     pub fn instructions(&self, harness: &str) -> Result<Option<String>> {
-        let mut parts = self.read("AGENTS.md")?;
-        parts.extend(self.read(&format!("{harness}/extra.md"))?);
-        let parts: Vec<&str> = parts
-            .iter()
-            .map(|p| p.trim())
-            .filter(|p| !p.is_empty())
-            .collect();
-        Ok((!parts.is_empty()).then(|| {
-            format!(
-                "<!-- agentcfg wrote this file and overwrites local edits. Change it in the config repo. -->\n\n{}\n",
-                parts.join("\n\n")
-            )
-        }))
+        let parts = self.instruction_parts(harness)?;
+        let parts: Vec<&str> = parts.iter().map(|(_, text)| text.trim()).collect();
+        Ok((!parts.is_empty()).then(|| format!("{HEADER}\n\n{}\n", parts.join("\n\n"))))
+    }
+
+    /// Returns the files that make up the instructions of a harness, in order, with their text.
+    pub fn instruction_parts(&self, harness: &str) -> Result<Vec<(String, String)>> {
+        let mut parts = Vec::new();
+        for rel in ["AGENTS.md".to_string(), format!("{harness}/extra.md")] {
+            for layer in self.layers_with(&rel) {
+                let text = self.read_text(&self.repo.join(&layer).join(&rel))?;
+                if !text.trim().is_empty() {
+                    parts.push((format!("{layer}/{rel}"), text));
+                }
+            }
+        }
+        Ok(parts)
+    }
+
+    /// Returns the names of the layers that have a file or folder, lowest first.
+    pub fn layers_with(&self, rel: &str) -> Vec<String> {
+        let layers = self.layers.iter().filter(|layer| layer.join(rel).exists());
+        layers.map(|layer| self.show(layer)).collect()
+    }
+
+    /// Returns one parsed file of one layer.
+    pub fn layer_value(&self, layer: &str, rel: &str) -> Result<Value> {
+        let text = self.read_text(&self.repo.join(layer).join(rel))?;
+        if rel.ends_with(".toml") {
+            parse_toml(&text)
+        } else {
+            parse_jsonc(&text)
+        }
     }
 
     /// Returns the skills by name. A skill in the profile replaces the whole common one.

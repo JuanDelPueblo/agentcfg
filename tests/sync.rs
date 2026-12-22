@@ -534,7 +534,7 @@ fn first_sync_backs_up_what_it_replaces() {
 }
 
 #[test]
-fn local_edits_are_undone_and_reported() {
+fn local_edits_stay_until_the_repo_changes_them() {
     let m = Machine::new();
     m.secret();
     m.init(&[]);
@@ -543,27 +543,107 @@ fn local_edits_are_undone_and_reported() {
         ".claude/settings.json",
         r#"{"model": "haiku", "env": {"A": "1"}, "theme": "dark"}"#,
     );
-    let status = m.ok(&["status"]);
+    let out = m.ok(&["sync"]);
+    assert!(out.contains("Up to date"), "{out}");
     assert!(
-        status.contains("Changed on this machine") && status.contains(".claude/CLAUDE.md"),
+        out.contains("Kept 2 local edits. Run `agentcfg upload`"),
+        "{out}"
+    );
+    assert_eq!(m.read(".claude/CLAUDE.md"), "tweaked\n");
+    assert_eq!(m.json(".claude/settings.json")["model"], "haiku");
+    let status = m.ok(&["status"]);
+    assert!(status.contains("Edited on this machine"), "{status}");
+    assert!(
+        status.contains("~/.claude/settings.json: model"),
         "{status}"
     );
+
+    // A change to another item leaves both edits alone.
+    m.push(&[(
+        "common/claude/settings.json",
+        r#"{"model": "opus", "env": {"A": "2"}}"#,
+    )]);
     m.ok(&["sync"]);
-    assert!(m.read(".claude/CLAUDE.md").contains("be brief"));
+    assert_eq!(m.read(".claude/CLAUDE.md"), "tweaked\n");
     assert_eq!(
         m.json(".claude/settings.json"),
-        json!({"model": "opus", "env": {"A": "1"}, "theme": "dark"})
+        json!({"model": "haiku", "env": {"A": "2"}, "theme": "dark"})
     );
+    assert!(m.backups().is_empty());
+
+    // The repo wins as soon as it changes the same items.
+    m.push(&[
+        ("common/AGENTS.md", "be kind\n"),
+        (
+            "common/claude/settings.json",
+            r#"{"model": "sonnet", "env": {"A": "2"}}"#,
+        ),
+    ]);
+    m.ok(&["sync"]);
+    assert!(m.read(".claude/CLAUDE.md").contains("be kind"));
+    assert_eq!(m.json(".claude/settings.json")["model"], "sonnet");
+    assert_eq!(m.json(".claude/settings.json")["theme"], "dark");
     let status = m.ok(&["status"]);
     assert!(
         status.contains("Local edits that were replaced"),
         "{status}"
     );
+    let backups = m.backups();
+    assert_eq!(backups.len(), 2, "{backups:?}");
+    for path in backups {
+        let text = fs::read_to_string(path).unwrap();
+        assert!(text == "tweaked\n" || text.contains("haiku"), "{text}");
+    }
+}
+
+#[test]
+fn an_edited_server_is_kept_or_replaced_as_a_whole() {
+    let m = Machine::new();
+    m.secret();
+    m.init(&[]);
+    // The user switches a server from a URL to a command.
+    let text = "model = \"gpt\"\n[mcp_servers.docs]\ncommand = \"mine\"\n[mcp_servers.local]\ncommand = \"srv\"\nargs = [\"--x\"]\nenv = { MODE = \"fast\" }\n";
+    m.write(".codex/config.toml", text);
+    m.ok(&["sync"]);
+    assert_eq!(m.read(".codex/config.toml"), text);
+    let config = "model = \"gpt\"\n[mcp_servers.docs]\nstartup_timeout_sec = 10\n";
+    m.push(&[("common/codex/config.toml", config)]);
+    m.ok(&["sync"]);
+    let codex = m.read(".codex/config.toml");
     assert!(
-        status.contains("~/.claude/settings.json: model"),
+        codex.contains("startup_timeout_sec = 10") && !codex.contains("mine"),
+        "{codex}"
+    );
+    assert!(
+        m.backups()
+            .iter()
+            .any(|p| fs::read_to_string(p).unwrap() == text)
+    );
+    let status = m.ok(&["status"]);
+    assert!(
+        status.contains("config.toml: mcp_servers.docs ("),
         "{status}"
     );
-    assert_eq!(m.backups().len(), 1);
+}
+
+#[test]
+fn deleted_files_come_back_and_linked_skills_stay() {
+    let m = Machine::new();
+    m.secret();
+    m.init(&[]);
+    fs::remove_file(m.path(".claude/CLAUDE.md")).unwrap();
+    fs::remove_dir_all(m.path(".claude/skills/a")).unwrap();
+    m.write("dev/a/SKILL.md", "work in progress\n");
+    m.write("dev/a/ref/one.md", "one\n");
+    symlink(m.path("dev/a"), m.path(".claude/skills/a")).unwrap();
+    m.ok(&["sync"]);
+    assert!(m.read(".claude/CLAUDE.md").contains("be brief"));
+    assert!(m.path(".claude/skills/a").is_symlink());
+    m.push(&[("common/skills/a/ref/one.md", "two\n")]);
+    m.ok(&["sync"]);
+    assert_eq!(m.read("dev/a/SKILL.md"), "work in progress\n");
+    assert!(!m.path(".claude/skills/a").is_symlink());
+    assert_eq!(m.read(".claude/skills/a/ref/one.md"), "two\n");
 }
 
 #[test]
@@ -587,7 +667,7 @@ fn bad_commit_keeps_the_last_good_one() {
         let out = m.fails(&["sync"]);
         assert!(out.contains("Couldn't apply commit"), "{out}");
         assert!(m.read(".claude/CLAUDE.md").contains("be brief"));
-        // Local edits are still undone while the newest commit is broken.
+        // Deleted files still come back while the newest commit is broken.
         fs::remove_file(m.path(".codex/AGENTS.md")).unwrap();
         m.fails(&["sync"]);
         assert!(m.read(".codex/AGENTS.md").contains("be brief"));
