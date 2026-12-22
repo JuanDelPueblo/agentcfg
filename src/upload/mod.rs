@@ -6,7 +6,7 @@
 //! that was pushed since.
 
 mod find;
-mod secret;
+pub mod secret;
 mod server;
 
 use crate::apply::{self, State};
@@ -16,12 +16,12 @@ use crate::git::{Repo, hide_password};
 use crate::harness::Plan;
 use crate::preview::{BOLD, DIM, GREEN, RED, YELLOW, clean, line_counts, paint, text_diff};
 use crate::secrets::Secrets;
-use crate::source::File;
+use crate::source::{File, Source};
 use crate::{count, print_changes, print_warnings};
 use anstream::{eprintln, print, println};
 use anyhow::{Context, Result, bail};
 use find::Finder;
-use secret::check_for_secrets;
+use secret::secret_in_file;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{IsTerminal, Write};
@@ -207,7 +207,11 @@ fn send(
     for file in repo.changed_files()? {
         let old = repo.committed(&file)?;
         let new = std::fs::read(paths.repo().join(&file)).unwrap_or_default();
-        check_for_secrets(&file, old.as_deref(), &new, secrets)?;
+        if let Some(place) = secret_in_file(&file, old.as_deref(), &new, secrets) {
+            bail!(
+                "Couldn't upload, because {place} looks like it has a password or token. Remove it and try again."
+            );
+        }
         shown.push((file, old, new));
     }
     if shown.is_empty() {
@@ -265,23 +269,38 @@ fn send(
     }
 
     let commit = repo.commit(&message(items))?;
-    // The secrets are saved before the push. If something stops the upload in between, a name without a
-    // server is harmless, but a server without its secret would stop working here.
-    if !new_secrets.is_empty() {
-        Secrets::append(&paths.secrets(), new_secrets).context("Couldn't save the secrets")?;
-    }
+    let secrets_file = paths.secrets();
+    let secrets_file = secrets_file.canonicalize().unwrap_or(secrets_file);
+    let before = std::fs::read(&secrets_file).unwrap_or_default();
     // Others may push at the same time, so this tries again with their newest commit.
-    for _ in 0..3 {
+    for attempt in 0..3 {
         let newest = repo.fetch()?;
         let combined = if newest == good {
             repo.checkout(&commit)?;
             commit.clone()
         } else {
+            // A new server in that commit may use one of the new names for another secret.
+            repo.checkout(&newest)?;
+            let names = Source::open(paths, config)?.referenced_names()?;
+            let clash = new_secrets.iter().find(|(name, _)| names.contains(name));
+            if let Some((name, _)) = clash {
+                if attempt > 0 && !new_secrets.is_empty() {
+                    apply::write_atomic(&secrets_file, &before, 0o600)?;
+                }
+                bail!(
+                    "Couldn't upload, because the config repo now uses {name} for something else. Run `agentcfg sync` and try again."
+                );
+            }
             let combined = repo.move_onto(&commit, &newest)?;
             usable("the config repo together with its newer changes")?;
             combined
         };
         repo.check_signature(&combined)?;
+        // The secrets are saved before the push. If something stops the upload in between, a name
+        // without a server is harmless, but a server without its secret would stop working here.
+        if attempt == 0 && !new_secrets.is_empty() {
+            Secrets::append(&secrets_file, new_secrets).context("Couldn't save the secrets")?;
+        }
         if repo.push(&combined, &branch)? {
             return Ok(Some(combined));
         }

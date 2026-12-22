@@ -1,5 +1,6 @@
 //! Fills `${NAME}` references from this machine's `secrets.env`.
 
+use crate::upload::secret::{is_secret_name, looks_secret};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -101,17 +102,15 @@ impl Secrets {
         self.values.insert(name, value);
     }
 
-    /// Returns the name of a secret whose value appears in the text.
-    pub fn found_in(&self, text: &str) -> Option<&str> {
-        let mut values = self.values.iter();
-        values
-            .find(|(_, value)| !positions(text, value).is_empty())
-            .map(|(name, _)| name.as_str())
+    /// Whether the value of a secret appears in the text.
+    pub fn found_in(&self, text: &str) -> bool {
+        let mut secrets = self.secret_values(6);
+        secrets.any(|(_, value)| !positions(text, value).is_empty())
     }
 
     /// Replaces the values of known secrets with `${NAME}`.
     pub fn to_references(&self, text: &str) -> String {
-        let mut values: Vec<_> = self.values.iter().collect();
+        let mut values: Vec<_> = self.secret_values(3).collect();
         values.sort_by_key(|(_, value)| std::cmp::Reverse(value.len()));
         let mut text = text.to_string();
         for (name, value) in values {
@@ -120,6 +119,18 @@ impl Secrets {
             }
         }
         text
+    }
+
+    /// `secrets.env` can also hold ordinary values, such as the name of a server. Those appear in
+    /// other text without being secret.
+    fn secret_values(&self, min: usize) -> impl Iterator<Item = (&String, &String)> {
+        self.values.iter().filter(move |(name, value)| {
+            let mixed = value.len() >= 10
+                && value.chars().any(|c| c.is_ascii_digit())
+                && value.chars().any(char::is_alphabetic)
+                && !value.contains(['.', '/', ' ']);
+            value.len() >= min && (is_secret_name(name) || looks_secret(value) || mixed)
+        })
     }
 
     /// Adds secrets to the end of the file, and leaves the rest of it alone.
@@ -159,21 +170,14 @@ impl Secrets {
     }
 }
 
-/// Finds a secret in a text. A short value only counts as a whole word with a letter and a digit,
-/// because `secrets.env` can also hold ordinary words such as `fast`.
+/// Finds a secret in a text. A short one only counts as a whole word.
 fn positions(text: &str, value: &str) -> Vec<usize> {
-    let letter = value.chars().any(char::is_alphabetic);
-    let digit = value.chars().any(|c| c.is_ascii_digit());
-    let short = value.len() < 8;
-    if value.len() < 4 || (short && !(letter && digit)) {
-        return Vec::new();
-    }
     let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
     let found = text.match_indices(value).map(|(at, _)| at);
     found
         .filter(|at| {
             let (before, after) = (&text[..*at], &text[at + value.len()..]);
-            !short || !(word(before.chars().next_back()) || word(after.chars().next()))
+            value.len() >= 8 || !(word(before.chars().next_back()) || word(after.chars().next()))
         })
         .collect()
 }

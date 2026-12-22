@@ -4,7 +4,7 @@ use crate::config::{Config, Paths};
 use crate::doc::{merge, parse_jsonc, parse_toml};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -183,6 +183,27 @@ impl Source {
     pub fn layers_with(&self, rel: &str) -> Vec<String> {
         let layers = self.layers.iter().filter(|layer| layer.join(rel).exists());
         layers.map(|layer| self.show(layer)).collect()
+    }
+
+    /// Returns every name that an MCP server refers to, in all folders. Other profiles matter too,
+    /// because their machines use the same names.
+    pub fn referenced_names(&self) -> Result<BTreeSet<String>> {
+        let mut out = BTreeSet::new();
+        for folder in list(&self.repo)? {
+            let file = self.repo.join(folder).join("mcp.json");
+            if file.is_file() {
+                for part in self.read_text(&file)?.split("${").skip(1) {
+                    let name = part.split(['}', ':']).next().unwrap_or_default();
+                    let name = if name == "env" {
+                        &part["env:".len()..]
+                    } else {
+                        name
+                    };
+                    out.insert(name.split('}').next().unwrap_or_default().to_string());
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Returns one parsed file of one layer.

@@ -1,6 +1,6 @@
 //! Translates MCP servers from the format of a harness, and moves their secrets out.
 
-use super::secret::{is_reference, is_secret_name, looks_random, looks_secret};
+use super::secret::{is_harmless, is_reference, is_secret_name, looks_random, looks_secret};
 use crate::config::Harness;
 use crate::doc::{KeyPath, leaves};
 use crate::secrets::Secrets;
@@ -132,6 +132,8 @@ pub struct Protector<'a> {
     pub server: &'a str,
     pub known: &'a Secrets,
     pub names: &'a Names,
+    /// Names that the repo already uses. Another server may expect another value there.
+    pub reserved: &'a BTreeSet<String>,
     /// The folder of the hook scripts on this machine.
     pub hooks: String,
     /// The secrets of this server that are not in `secrets.env` yet.
@@ -177,7 +179,7 @@ impl Protector<'_> {
         let taken = |name: &String| {
             let names = self.names.borrow();
             let value = names.get(name).map(String::as_str).or(self.known.get(name));
-            value.is_some_and(|value| value != secret)
+            value.map_or(self.reserved.contains(name), |value| value != secret)
         };
         let server = upper(self.server);
         let mut candidates = vec![wanted.to_string(), format!("{server}_{wanted}")];
@@ -202,7 +204,10 @@ impl Protector<'_> {
         if value.is_empty() || is_reference(&value) {
             return value;
         }
-        if is_secret_name(name) || looks_secret(&value) || looks_random(&value) {
+        // A random id is public when the name says so, as in TEAM_ID.
+        let id = name.to_ascii_lowercase().ends_with("id");
+        let secret = is_secret_name(name) && !is_harmless(&value);
+        if secret || looks_secret(&value) || (looks_random(&value) && !id) {
             return self.move_out(&upper(name), &value);
         }
         value
@@ -227,6 +232,9 @@ impl Protector<'_> {
             || is_reference(&value)
             || harmless.contains(&&*lower)
             || lower.ends_with("-version")
+            || lower.starts_with("x-mcp-")
+            || is_harmless(&value)
+            || value.len() < 6 && value.chars().all(|c| c.is_ascii_digit())
         {
             return value;
         }
@@ -260,7 +268,8 @@ impl Protector<'_> {
         if let Some((name, value)) = arg.split_once('=')
             && !name.contains("://")
         {
-            let secret = is_secret_name(name) || looks_secret(value) || looks_random(value);
+            let named = is_secret_name(name) && !is_harmless(value);
+            let secret = named || looks_secret(value) || looks_random(value);
             if !secret || value.is_empty() || is_reference(value) {
                 return arg;
             }
@@ -271,6 +280,7 @@ impl Protector<'_> {
             && flag.starts_with('-')
             && !flag.contains('=')
             && is_secret_name(flag)
+            && !is_harmless(&arg)
         {
             let name = upper(flag.trim_start_matches('-'));
             return self.move_out(&format!("{}_{name}", upper(self.server)), &arg);
@@ -317,7 +327,9 @@ impl Protector<'_> {
                     } if old_len == new_len => {
                         for offset in 0..new_len {
                             let text = &repo[old_index + offset];
-                            if self.rotated(Some(text), &new[new_index + offset]) {
+                            // Behind another option, the value has another meaning.
+                            let same_place = offset == 0 || !text.starts_with("${");
+                            if same_place && self.rotated(Some(text), &new[new_index + offset]) {
                                 kept[new_index + offset] = Some(text);
                             }
                         }
@@ -392,13 +404,14 @@ mod tests {
     fn server_secrets_get_names() {
         let mut known = Secrets::default();
         known.insert("SHARED".into(), "shared-value-1".into());
-        known.insert("SHORT".into(), "pa55wd".into());
+        known.insert("SHORT_PASS".into(), "pa55wd".into());
         known.insert("API_KEY".into(), "other".into());
         let names = Names::default();
         let mut protector = Protector {
             server: "my-srv",
             known: &known,
             names: &names,
+            reserved: &BTreeSet::from(["DB_PASS".to_string()]),
             hooks: "/home/me/hooks".into(),
             new: Vec::new(),
             problem: None,
@@ -444,7 +457,7 @@ mod tests {
             server.args,
             strings([
                 "--x=${SHARED}",
-                "${SHORT}",
+                "${SHORT_PASS}",
                 "-e",
                 "GH_TOKEN=${GH_TOKEN}",
                 "--api-key",
@@ -460,12 +473,15 @@ mod tests {
             ("API_KEY", "${MY_SRV_API_KEY_2}"),
             ("MODE", "fast"),
             ("T", "${ALREADY}"),
-            ("DB_PASS", "${DB_PASS}"),
+            ("DB_PASS", "${MY_SRV_DB_PASS}"),
         ]);
         assert_eq!(server.env.len(), env.len());
         assert_eq!(server.env["MODE"], "fast");
         assert_eq!(server.env["T"], "${ALREADY}");
-        assert_eq!(server.env["DB_PASS"], "${DB_PASS}");
+        assert_eq!(
+            server.env["DB_PASS"], "${MY_SRV_DB_PASS}",
+            "the repo uses DB_PASS"
+        );
         assert!(
             server.env["API_KEY"].starts_with("${MY_SRV_"),
             "{}",
@@ -488,6 +504,7 @@ mod tests {
             server: "s",
             known: &known,
             names: &names,
+            reserved: &BTreeSet::from(["DB_PASS".to_string()]),
             hooks: "/hooks".into(),
             new: Vec::new(),
             problem: None,
@@ -509,6 +526,12 @@ mod tests {
         );
         assert_eq!(args, strings(["--token", "${TOK}", "--mode", "slow"]));
         assert_eq!(protector.rotated, ["TOK"]);
+        let args = protector.args(
+            &strings(["--token", "x"]),
+            &strings(["--token", "${TOK}"]),
+            &strings(["--config", "/etc/srv.toml"]),
+        );
+        assert_eq!(args, strings(["--config", "/etc/srv.toml"]));
         assert_eq!(
             protector.header("Authorization", Some("Bearer ${A}"), "Bearer new"),
             "Bearer ${A}"

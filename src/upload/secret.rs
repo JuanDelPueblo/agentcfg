@@ -1,78 +1,187 @@
 //! Recognizes secrets, so that `agentcfg upload` can keep them out of the config repo.
 //!
 //! No list of token formats is complete, so names matter most: a value counts as secret when its
-//! name says so, whatever it looks like.
+//! name says so, whatever it looks like. How strict the check is depends on the place. In an MCP
+//! server a wrong guess only moves a value to `secrets.env`. In a skill it blocks the upload, and
+//! source code is full of words such as `key` and `token`.
 
 use crate::preview::clean;
 use crate::secrets::Secrets;
-use anyhow::{Result, bail};
 use std::collections::BTreeSet;
+use std::path::Path;
 
-/// The last check before anything is shown or sent. It looks only at new lines, because the repo
-/// may already contain something that looks like a secret.
-pub fn check_for_secrets(
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    /// Instructions and documentation, which have examples.
+    Prose,
+    /// JSON, TOML and similar files, which have real values.
+    Data,
+    /// Scripts and source code.
+    Code,
+}
+
+/// Looks for secrets in the new lines of a file. The repo may already contain something that looks
+/// like a secret. Returns a description of the first one, without its value.
+pub fn secret_in_file(
     file: &str,
     old: Option<&[u8]>,
     new: &[u8],
     secrets: &Secrets,
-) -> Result<()> {
+) -> Option<String> {
     let old = String::from_utf8_lossy(old.unwrap_or_default());
     let new = String::from_utf8_lossy(new);
-    // Prose has examples such as `token: abc`. A data file has real values.
-    let data = [
-        ".json", ".jsonc", ".toml", ".yaml", ".yml", ".ini", ".env", ".conf",
-    ];
-    let strict = data.iter().any(|end| file.ends_with(end));
+    let end = Path::new(file)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default();
+    let place = match end {
+        "md" | "mdx" | "txt" | "rst" | "" if !new.starts_with("#!") => Place::Prose,
+        "json" | "jsonc" | "json5" | "toml" | "yaml" | "yml" | "ini" | "conf" | "cfg" | "env"
+        | "properties" => Place::Data,
+        _ => Place::Code,
+    };
     let known: BTreeSet<&str> = old.lines().collect();
-    for line in new.lines().filter(|line| !known.contains(line)) {
-        let named = named_values(line)
-            .iter()
-            .any(|(name, value)| is_secret_name(name) && is_literal(value, strict));
-        if secrets.found_in(line).is_some() || looks_secret(line) || named {
-            bail!(
-                "Couldn't upload {}, because a new line looks like it has a password or token. Remove it and try again.",
-                clean(file)
-            );
-        }
+    let mut lines = new
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| !known.contains(line));
+    let found = lines.find(|(_, line)| {
+        secrets.found_in(line) || looks_secret(line) || has_named_secret(line, place)
+    });
+    if let Some((number, _)) = found {
+        return Some(format!("{} line {}", clean(file), number + 1));
     }
-    Ok(())
+    // A file such as token.txt may hold nothing but the token.
+    let text = new.trim();
+    let only_token = text.len() >= 20 && !text.contains(char::is_whitespace) && looks_random(text);
+    (only_token && old.trim() != text).then(|| clean(file))
 }
 
-/// Whether a value is written out, and not a reference such as `${NAME}` or a placeholder.
-fn is_literal(value: &str, strict: bool) -> bool {
+/// Whether a list or a text of a setting contains a secret, such as `--token abc` in a command.
+pub fn secret_in_setting(text: &str, secrets: &Secrets) -> bool {
+    // Random parts are common in settings, for example in the names of tools. In a URL they often
+    // are the secret itself.
+    let url = text.contains("://") && looks_random(text);
+    secrets.found_in(text) || looks_secret(text) || url || has_named_secret(text, Place::Data)
+}
+
+struct Named {
+    name: String,
+    value: String,
+    quoted: bool,
+    /// Written as `NAME=value` without spaces, as in a shell.
+    tight: bool,
+    flag: bool,
+}
+
+fn has_named_secret(line: &str, place: Place) -> bool {
+    named_values(line).iter().any(|named| {
+        let Named { name, value, .. } = named;
+        let shell = named.tight && !name.chars().any(|c| c.is_ascii_lowercase());
+        let secret_name = if named.flag || shell {
+            is_secret_name(name)
+        } else {
+            is_secret_setting(name)
+        };
+        if !secret_name || !is_literal(value) {
+            return false;
+        }
+        let mixed = value.len() >= 8
+            && value.chars().any(char::is_alphabetic)
+            && value.chars().any(|c| c.is_ascii_digit());
+        match place {
+            Place::Prose => mixed && !value.contains(['(', '[', '.']),
+            Place::Data => true,
+            // Without quotes this is a variable or a call, except in a shell script.
+            Place::Code => {
+                named.quoted || ((shell || named.flag) && !value.contains(['(', '[', '.']))
+            }
+        }
+    })
+}
+
+/// Whether a value is written out, and not a reference, a placeholder or a plain option.
+fn is_literal(value: &str) -> bool {
     let value = value.trim();
+    if value.len() < 4 || is_reference(value) || is_harmless(value) || is_variable(value) {
+        return false;
+    }
     let lower = value.to_ascii_lowercase();
     let placeholder = [
         "your",
         "example",
         "xxx",
         "...",
-        "changeme",
         "placeholder",
         "***",
-    ]
-    .iter()
-    .any(|word| lower.contains(word))
-        || value.starts_with(['<', '{', '[', '$', '(', '%'])
-        || [
-            "true", "false", "null", "none", "string", "password", "secret", "token", "key",
-            "required", "optional",
-        ]
-        .contains(&&*lower);
-    if placeholder {
-        // A password may start with one of these characters, so only a whole reference is safe.
-        return strict && value.starts_with('$') && !is_reference(value) && value.len() >= 4;
-    }
-    let letters = value.chars().any(char::is_alphabetic);
-    let digits = value.chars().any(|c| c.is_ascii_digit());
-    if strict {
-        value.len() >= 4
-    } else {
-        value.len() >= 8 && letters && digits
-    }
+        "changeme",
+        "change-me",
+    ];
+    !placeholder.iter().any(|word| lower.contains(word))
+        && !value.starts_with(['<', '{', '[', '(', '%'])
+}
+
+/// Whether the value is itself the name of a variable, such as `EXA_API_KEY`. Some settings hold the
+/// name of the variable that has the secret.
+pub fn is_variable(value: &str) -> bool {
+    crate::secrets::is_name(value)
+        && value.contains('_')
+        && !value.chars().any(|c| c.is_ascii_lowercase())
+}
+
+/// Words and numbers that are never a secret, even when the name says so.
+pub fn is_harmless(value: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "true",
+        "false",
+        "null",
+        "none",
+        "undefined",
+        "string",
+        "number",
+        "boolean",
+        "text",
+        "password",
+        "secret",
+        "token",
+        "key",
+        "required",
+        "optional",
+        "basic",
+        "bearer",
+        "oauth",
+        "oauth2",
+        "auto",
+        "on",
+        "off",
+        "yes",
+        "no",
+        "enabled",
+        "disabled",
+        "all",
+        "any",
+        "not-needed",
+        "not_needed",
+        "dummy",
+        "local",
+        "keyring",
+        "keychain",
+        "file",
+        "env",
+        "test",
+        "enter",
+        "header",
+        "query",
+        "cookie",
+    ];
+    // A version such as `^0.6.0`. Digits alone could be a PIN or a password.
+    let version = |c: char| c.is_ascii_digit() || "^~<>=.*x- ".contains(c);
+    WORDS.contains(&&*value.to_ascii_lowercase())
+        || (value.len() < 12 && value.contains('.') && value.chars().all(version))
 }
 
 /// Whether the text only consists of references and an optional scheme, such as "Bearer ${NAME}".
+/// A default, as in `${NAME:-abc}`, is written out and could be the secret.
 pub fn is_reference(text: &str) -> bool {
     let mut rest = text.trim();
     if let Some((scheme, value)) = rest.split_once(' ')
@@ -96,6 +205,12 @@ pub fn is_reference(text: &str) -> bool {
         let Some(end) = body.find('}') else {
             return false;
         };
+        if let Some((_, default)) = body[..end].split_once(":-")
+            && !default.is_empty()
+            && !is_harmless(default)
+        {
+            return false;
+        }
         rest = &body[end + 1..];
         found = true;
     }
@@ -103,34 +218,75 @@ pub fn is_reference(text: &str) -> bool {
 }
 
 /// Finds pairs such as `name: value`, `"name": "value"`, `NAME=value` and `--name value`.
-fn named_values(line: &str) -> Vec<(String, String)> {
+fn named_values(line: &str) -> Vec<Named> {
+    const QUOTES: [char; 3] = ['"', '\'', '`'];
     let part = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
-    let value = |text: &str| {
-        let text = text.trim_start_matches([' ', '"', '\'', '`', '\\']);
-        let mut words = text.split([' ', '"', '\'', '`', ',', ';', '\\']);
+    // Returns the value and whether it is quoted. Quotes inside JSON text have a backslash.
+    let value = |text: &str| -> (String, bool) {
+        let text = text.trim_start_matches([' ', '\\']);
+        let inner = text.trim_start_matches(QUOTES);
+        let quoted = inner.len() < text.len();
+        let stop = |c: char| QUOTES.contains(&c) || c == '\\' || (!quoted && " ,;".contains(c));
+        let whole = inner.split(stop).next().unwrap_or_default().trim();
+        let mut words = inner.split(|c: char| QUOTES.contains(&c) || " ,;\\".contains(c));
         let first = words.next().unwrap_or_default();
-        let scheme = ["bearer", "basic", "token"].contains(&&*first.to_ascii_lowercase());
-        let word = if scheme {
-            words.next().unwrap_or_default()
-        } else {
-            first
-        };
-        word.to_string()
+        if ["bearer", "basic", "token"].contains(&&*first.to_ascii_lowercase()) {
+            return (words.next().unwrap_or_default().to_string(), true);
+        }
+        // Several words are a sentence, such as the label of a password field.
+        let sentence = quoted && whole.contains(' ');
+        (
+            if sentence {
+                String::new()
+            } else {
+                whole.to_string()
+            },
+            quoted,
+        )
     };
     let mut out = Vec::new();
     for (at, _) in line.match_indices([':', '=']) {
-        let before = line[..at].trim_end_matches([' ', '"', '\'', '`', '\\']);
-        let start = before.rfind(|c| !part(c)).map_or(0, |i| {
-            i + before[i..].chars().next().map_or(1, char::len_utf8)
+        let after = &line[at + 1..];
+        // Not an assignment: `==`, `=>`, `::` and `://`.
+        if after.starts_with(['=', '>', ':', '/'])
+            || line[..at].ends_with(['=', ':', '!', '<', '>'])
+        {
+            continue;
+        }
+        let before = line[..at].trim_end_matches([' ', '\\', '"', '\'', '`']);
+        let start = before
+            .char_indices()
+            .rev()
+            .take_while(|(_, c)| part(*c))
+            .last()
+            .map_or(at, |(i, _)| i);
+        let name = line[start.min(before.len())..before.len()].to_string();
+        let flag = name.starts_with("--");
+        let tight = before.len() == at && !after.starts_with(' ');
+        let (value, quoted) = value(after);
+        out.push(Named {
+            name,
+            value,
+            quoted,
+            tight,
+            flag,
         });
-        out.push((before[start..].to_string(), value(&line[at + 1..])));
     }
     for (at, _) in line.match_indices("--") {
-        let flag: String = line[at + 2..].chars().take_while(|c| part(*c)).collect();
-        let rest = &line[at + 2 + flag.len()..];
-        if rest.starts_with([' ', '"', '\'']) {
-            let rest = rest.trim_start_matches(['"', '\'', ',', ' ']);
-            out.push((flag, value(rest)));
+        let name: String = line[at + 2..].chars().take_while(|c| part(*c)).collect();
+        let rest = &line[at + 2 + name.len()..];
+        if !name.is_empty() && rest.starts_with([' ', '"', '\'', '\\']) {
+            let rest = rest.trim_start_matches(['"', '\'', ',', ' ', '\\']);
+            if !rest.starts_with('-') {
+                let (value, quoted) = value(rest);
+                out.push(Named {
+                    name,
+                    value,
+                    quoted,
+                    tight: false,
+                    flag: true,
+                });
+            }
         }
     }
     out
@@ -185,35 +341,42 @@ pub fn looks_secret(text: &str) -> bool {
         return true;
     }
     text.split([' ', '"', '\'', '`', '<', '>', '(', ')'])
-        .filter_map(|word| word.split_once("://"))
-        .any(|(_, rest)| {
-            let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
-            // A password may contain an @ or a slash, so this looks at everything before the last @.
-            let host = if host.contains('@') { host } else { rest };
-            let login = host
-                .rsplit_once('@')
-                .and_then(|(login, _)| login.split_once(':'));
-            let query = rest
-                .split_once('?')
-                .map(|(_, query)| query)
-                .unwrap_or_default();
-            login.is_some_and(|(_, password)| {
-                !password.is_empty()
-                    && !is_reference(password)
-                    && !["password", "pass"].contains(&password)
-            }) || query
-                .split('&')
-                .filter_map(|pair| pair.split_once('='))
-                .any(|(name, value)| is_secret_name(name) && is_literal(value, true))
-        })
+        .any(url_has_secret)
 }
 
-/// Whether the text contains a long random string or a UUID. Prose also has these, for example as
-/// commit ids, so this only applies to MCP servers and settings.
+fn url_has_secret(word: &str) -> bool {
+    let Some((scheme, rest)) = word.split_once("://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    // In the address of a database, people often leave a slash in the password as it is.
+    let web = scheme.ends_with("http") || scheme.ends_with("https");
+    let host = if web || host.contains('@') {
+        host
+    } else {
+        rest
+    };
+    let login = host
+        .rsplit_once('@')
+        .and_then(|(login, _)| login.split_once(':'));
+    let password = login.is_some_and(|(user, password)| {
+        password != user
+            && !password.is_empty()
+            && !is_reference(password)
+            && !is_harmless(password)
+            && !["pass", "user:password"].contains(&password)
+    });
+    let query = rest
+        .split_once('?')
+        .map(|(_, query)| query)
+        .unwrap_or_default();
+    let mut pairs = query.split('&').filter_map(|pair| pair.split_once('='));
+    password || pairs.any(|(name, value)| is_secret_name(name) && is_literal(value))
+}
+
+/// Whether the text contains a long random string or a UUID. Prose and code also have these, for
+/// example as commit ids, so this only applies to MCP servers and to URLs in settings.
 pub fn looks_random(text: &str) -> bool {
-    let hashes = ["sha256:", "sha512-", "sha256-"]
-        .iter()
-        .any(|hash| text.contains(hash));
     let long = |word: &str| {
         let digits = word.bytes().filter(u8::is_ascii_digit).count();
         word.len() >= 20 && digits >= 3 && word.bytes().any(|b| b.is_ascii_alphabetic())
@@ -222,15 +385,28 @@ pub fn looks_random(text: &str) -> bool {
         let lengths: Vec<usize> = word.split('-').map(str::len).collect();
         lengths == [8, 4, 4, 4, 12] && word.chars().all(|c| c == '-' || c.is_ascii_hexdigit())
     };
-    !hashes
-        && (text.split(|c: char| !c.is_ascii_alphanumeric()).any(long)
-            || text
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-                .any(uuid))
+    // Checksums, pinned commits and store paths are public.
+    if ["sha256:", "sha512-", "sha256-", "/nix/store/"]
+        .iter()
+        .any(|public| text.contains(public))
+    {
+        return false;
+    }
+    let commit = |word: &str| {
+        let at = word.as_ptr() as usize - text.as_ptr() as usize;
+        word.len() == 40
+            && word.chars().all(|c| c.is_ascii_hexdigit())
+            && text[..at].ends_with(['@', '#'])
+    };
+    let mut words = text.split(|c: char| !c.is_ascii_alphanumeric());
+    words.any(|word| long(word) && !commit(word))
+        || text
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .any(uuid)
 }
 
-/// Whether a setting, header, flag or variable with this name usually holds a secret.
-pub fn is_secret_name(name: &str) -> bool {
+/// Splits a name such as `DB_PASS`, `x-api-key` or `apiKey` into lower-case words.
+fn words(name: &str) -> Vec<String> {
     let mut words: Vec<String> = vec![String::new()];
     let mut lower = false;
     for c in name.chars() {
@@ -245,38 +421,87 @@ pub fn is_secret_name(name: &str) -> bool {
         }
     }
     words.retain(|word| !word.is_empty());
+    words
+}
+
+/// Whether a header, flag or variable with this name usually holds a secret.
+pub fn is_secret_name(name: &str) -> bool {
+    let words = words(name);
     let last = words.last().map(String::as_str).unwrap_or_default();
-    // These hold a number, a file, or the name of something that holds the secret.
-    if [
+    is_secret_setting(name) || (["key", "keys", "auth"].contains(&last) && !holds_a_name(&words))
+}
+
+/// Whether the value is a number, a file, or the name of something that holds the secret.
+fn holds_a_name(words: &[String]) -> bool {
+    const LAST: &[&str] = &[
         "helper", "file", "path", "name", "limit", "type", "count", "budget", "var", "vars", "env",
-        "ttl", "command", "id",
-    ]
-    .contains(&last)
-    {
-        return false;
-    }
-    let secret = [
-        "token",
-        "secret",
-        "secrets",
+        "ttl", "command", "id", "store", "url", "endpoint", "header", "headers", "field", "prefix",
+        "size", "length", "index",
+    ];
+    let last = words.last().map(String::as_str).unwrap_or_default();
+    let env_key = words.len() >= 2 && words[words.len() - 2] == "env" && last == "key";
+    let webhook = words.iter().any(|word| word == "webhook" || word == "dsn");
+    env_key || (LAST.contains(&last) && !webhook)
+}
+
+/// Like `is_secret_name`, for settings and code. There, a plain `key` is any kind of key.
+pub fn is_secret_setting(name: &str) -> bool {
+    const ENDINGS: &[&str] = &[
         "password",
         "passwd",
-        "pass",
-        "pwd",
         "passphrase",
+        "token",
+        "secret",
+        "apikey",
+        "accesskey",
+        "secretkey",
+        "privatekey",
+        "authkey",
+    ];
+    const ANYWHERE: &[&str] = &[
+        "secrets",
         "credential",
         "credentials",
         "creds",
-        "apikey",
         "authorization",
-        "cookie",
         "webhook",
         "dsn",
-        "pat",
         "bearer",
         "jwt",
     ];
-    ["key", "keys"].contains(&last) || words.iter().any(|word| secret.contains(&word.as_str()))
+    const BEFORE_KEY: &[&str] = &[
+        "api",
+        "access",
+        "secret",
+        "private",
+        "auth",
+        "encryption",
+        "signing",
+        "account",
+        "master",
+        "service",
+        "license",
+        "subscription",
+        "app",
+        "deploy",
+        "ssh",
+        "session",
+        "integration",
+    ];
+    let words = words(name);
+    if holds_a_name(&words) {
+        return false;
+    }
+    let last = words.last().map(String::as_str).unwrap_or_default();
+    let before = words
+        .len()
+        .checked_sub(2)
+        .map(|at| words[at].as_str())
+        .unwrap_or_default();
+    words.iter().any(|word| {
+        ANYWHERE.contains(&word.as_str()) || ENDINGS.iter().any(|end| word.ends_with(end))
+    }) || ["pass", "pwd", "pat", "cookie"].contains(&last)
+        || (["key", "keys"].contains(&last) && BEFORE_KEY.contains(&before))
 }
 
 #[cfg(test)]
@@ -305,6 +530,9 @@ mod tests {
             "ssh://git@github.com:22/x",
             "npm_config_registry",
             "8f14e45fceea167a5a36dedd4bea2543",
+            "http://localhost:5173/@vite/client",
+            "postgres://postgres:postgres@localhost:5432/app",
+            "postgres://user:password@host/db",
         ] {
             assert!(!looks_secret(text), "{text}");
         }
@@ -312,10 +540,14 @@ mod tests {
             "https://x.example/s/Zk3kq9Xw2LmN8vRt5YpB1c/mcp"
         ));
         assert!(looks_random("7f3c9a1e-1b2c-4d5e-8f90-0123456789ab"));
-        assert!(!looks_random(
-            "@modelcontextprotocol/server-everything@2025.11.25"
-        ));
-        assert!(!looks_random("img@sha256:0123456789abcdef0123456789abcdef"));
+        for text in [
+            "@modelcontextprotocol/server-everything@2025.11.25",
+            "img@sha256:0123456789abcdef0123456789abcdef",
+            "git+https://github.com/o/r@8f14e45fceea167a5a36dedd4bea25438f14e45f",
+            "/nix/store/0c5m1x2y3z4a5b6c7d8f9g0h1i2j3k4l-srv/index.js",
+        ] {
+            assert!(!looks_random(text), "{text}");
+        }
     }
 
     #[test]
@@ -333,6 +565,12 @@ mod tests {
             "SLACK_WEBHOOK_URL",
             "SENTRY_DSN",
             "Cookie",
+            "PGPASSWORD",
+            "apitoken",
+            "accesskey",
+            "BASIC_AUTH",
+            "MYSQL_PWD",
+            "GH_PAT",
         ] {
             assert!(is_secret_name(name), "{name}");
         }
@@ -344,40 +582,82 @@ mod tests {
             "author",
             "MODE",
             "bearer_token_env_var",
-            "auth",
             "compass",
             "KEYBOARD",
             "token_file",
+            "env_key",
+            "pass-through",
+            "TEAM_ID",
+            "cli_auth_credentials_store",
+            "TOKEN_URL",
         ] {
             assert!(!is_secret_name(name), "{name}");
         }
+        for name in ["key", "cache-key", "primary_key", "auth", "sortKey"] {
+            assert!(!is_secret_setting(name), "{name}");
+        }
+        assert!(is_secret_setting("api_key") && is_secret_setting("privateKey"));
+    }
+
+    fn secret(file: &str, line: &str) -> bool {
+        secret_in_file(file, None, line.as_bytes(), &Secrets::default()).is_some()
     }
 
     #[test]
-    fn checks_new_lines_of_files() {
-        let secret = |file: &str, line: &str| {
-            check_for_secrets(file, None, line.as_bytes(), &Secrets::default()).is_err()
-        };
-        for line in [
-            r#"{"api_key": "0a1b2c", "x": 1}"#,
-            r#""password": "hunter2""#,
-            "db_pass = 'abcd'",
-            r#""args": ["--api-key", "7f3c9a"]"#,
-            r#""command": "curl -H 'Authorization: Bearer 0123456789abcdef' x""#,
-            r#""token": "$ecret9""#,
+    fn finds_secrets_in_files() {
+        for (file, line) in [
+            ("a.json", r#"{"api_key": "0a1b2c", "x": 1}"#),
+            ("a.json", r#""password": "hunter2""#),
+            ("a.ini", "db_pass = 'abcd'"),
+            ("a.yaml", "password: hunter2"),
+            ("a.yaml", "password: 12345678"),
+            ("a.json", r#""args": ["--api-key", "7f3c9a"]"#),
+            (
+                "a.json",
+                r#""command": "curl -H 'Authorization: Bearer 0123456789abcdef' x""#,
+            ),
+            ("a.json", r#""token": "$ecret9""#),
+            ("a.json", r#""API_KEY": "${API_KEY:-summer-rain}""#),
+            ("SKILL.md", "Use `API_KEY=0a1b2c3d4e` here."),
+            ("deploy.sh", "export DB_PASSWORD=hunter2"),
+            ("deploy.sh", "API_KEY='summer-rain-falls'"),
+            ("deploy", "#!/bin/sh\nrun --token hunter2"),
+            ("run.py", "password = \"correct-horse-battery\""),
+            ("token.txt", "0a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d\n"),
         ] {
-            assert!(secret("a.json", line), "{line}");
+            assert!(secret(file, line), "{file}: {line}");
         }
-        assert!(secret("SKILL.md", "Use `API_KEY=0a1b2c3d4e` here."));
+        let text = b"a\nb\ntoken = \"hunter2\"\n";
+        let found = secret_in_file("x/run.py", None, text, &Secrets::default());
+        assert_eq!(found.as_deref(), Some("x/run.py line 3"));
+    }
+
+    #[test]
+    fn leaves_ordinary_files_alone() {
         for (file, line) in [
             ("a.json", r#""Authorization": "Bearer ${X}""#),
             ("a.json", r#""token": "{env:X}", "maxTokens": "1000""#),
             ("a.toml", "bearer_token_env_var = \"GITHUB\""),
-            ("SKILL.md", "Set `API_KEY=your-key-1234` and token: string."),
+            ("a.toml", "env_key = \"OPENROUTER_API_KEY\""),
+            ("a.toml", "cli_auth_credentials_store = \"keyring\""),
+            ("package.json", r#""cookie": "^0.6.0""#),
+            ("a.json", r#"{"key": "Enter"}"#),
+            ("a.json", r#"{"password": "Enter the password"}"#),
+            ("a.yaml", "key: build-cache"),
+            ("run.py", "rows = sorted(rows, key=itemgetter(1))"),
+            ("run.py", "token = tokens[index1]"),
+            ("run.py", "if token == \"abcdef\":"),
+            ("run.js", "const key = hash256(data);"),
             (
-                "SKILL.md",
+                "run.ts",
+                "function f(token: string, password: Password1) {}",
+            ),
+            ("run.sh", "API_KEY=$(pass show api1)"),
+            (
+                "run.sh",
                 "curl -H \"Authorization: Bearer $GITHUB_TOKEN\" https://x",
             ),
+            ("SKILL.md", "Set `API_KEY=your-key-1234` and token: string."),
             (
                 "SKILL.md",
                 "The key: value pairs. The password: choose one.",
@@ -390,10 +670,26 @@ mod tests {
 
     #[test]
     fn references() {
-        for text in ["${A}", "Bearer ${A}", "$A", "{env:A}", "${A}${B:-c}"] {
+        for text in [
+            "${A}",
+            "Bearer ${A}",
+            "$A",
+            "{env:A}",
+            "${A}${B:-}",
+            "${A:-none}",
+        ] {
             assert!(is_reference(text), "{text}");
         }
-        for text in ["", "a", "x${A}", "${A}x", "$a$b", "S3cr$t", "Bearer x"] {
+        for text in [
+            "",
+            "a",
+            "x${A}",
+            "${A}x",
+            "$a$b",
+            "S3cr$t",
+            "Bearer x",
+            "${A:-summer-rain}",
+        ] {
             assert!(!is_reference(text), "{text}");
         }
     }

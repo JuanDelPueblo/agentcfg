@@ -1,6 +1,6 @@
 //! Edits single keys of a JSON, JSONC or TOML file and leaves the rest of the text alone.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use jsonc_parser::ParseOptions;
 use jsonc_parser::cst::{CstInputValue, CstObject, CstRootNode};
 use serde::{Deserialize, Serialize};
@@ -34,7 +34,7 @@ impl Doc {
                 }
                 Ok(Doc::Json(root))
             }
-            Format::Toml => Ok(Doc::Toml(Box::new(text.parse()?))),
+            Format::Toml => Ok(Doc::Toml(Box::new(read_toml(text)?))),
         }
     }
 
@@ -181,8 +181,17 @@ pub fn parse_jsonc(text: &str) -> Result<Value> {
         .unwrap_or(Value::Null))
 }
 
+/// The parser's own message quotes the line, which can hold a secret.
+fn read_toml(text: &str) -> Result<DocumentMut> {
+    text.parse::<DocumentMut>().map_err(|e| {
+        let at = e.span().map_or(0, |span| span.start);
+        let line = text.bytes().take(at).filter(|b| *b == b'\n').count() + 1;
+        anyhow!("Line {line} isn't valid TOML")
+    })
+}
+
 pub fn parse_toml(text: &str) -> Result<Value> {
-    item_to_json(text.parse::<DocumentMut>()?.as_item())
+    item_to_json(read_toml(text)?.as_item())
 }
 
 fn item_to_json(item: &Item) -> Result<Value> {

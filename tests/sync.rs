@@ -1491,6 +1491,214 @@ fn upload_leaves_nothing_out_silently() {
 }
 
 #[test]
+fn a_name_in_the_repo_never_gets_the_secret_of_another_server() {
+    let m = Machine::new();
+    m.secret();
+    m.allow_upload();
+    let other = r#"{"mcpServers": {"other": {"url": "https://other.example/mcp", "headers": {"X-Key": "${API_KEY}"}}}}"#;
+    m.push(&[("laptop/mcp.json", other), ("server/mcp.json", other)]);
+    m.init(&["--profile", "server"]);
+    m.write(
+        ".claude.json",
+        r#"{"mcpServers": {"mine": {"command": "mine", "env": {"API_KEY": "my-private-1"}}}}"#,
+    );
+    has(&m.upload("1\nc\ny\n"), &["Uploaded 1 change"]);
+    let mine = &m.repo_json("common/mcp.json")["mcpServers"]["mine"];
+    assert_eq!(mine["env"]["API_KEY"], "${MINE_API_KEY}");
+    assert!(!m.read(".codex/config.toml").contains("other.example"));
+
+    // The same, but the other server arrives while the upload waits.
+    m.write(
+        ".claude.json",
+        r#"{"mcpServers": {"next": {"command": "next", "env": {"NEXT_TOKEN": "my-private-2"}}}}"#,
+    );
+    m.push(&[("server/mcp.json", &other.replace("API_KEY", "NEXT_TOKEN"))]);
+    let before = m.log();
+    has(
+        &m.upload("1\nc\ny\n"),
+        &["the config repo now uses NEXT_TOKEN for something else"],
+    );
+    assert_eq!(m.log(), before);
+    assert!(
+        !m.read(".config/agentcfg/secrets.env")
+            .contains("NEXT_TOKEN")
+    );
+    m.ok(&["sync"]);
+    assert!(!m.read(".codex/config.toml").contains("my-private-2"));
+}
+
+#[test]
+fn secrets_in_unusual_places_stay_here() {
+    let m = Machine::new();
+    m.write(
+        ".config/agentcfg/secrets.env",
+        "DB_PASS=letmein\nDOCS_HOST=docs.example\nDOCS_TOKEN=x1\n",
+    );
+    m.allow_upload();
+    let mcp = MCP.replace("\"--x\"", "\"--conn=host=a;user=u;pw=${DB_PASS}\"");
+    m.push(&[("common/mcp.json", &mcp)]);
+    m.init(&[]);
+    let file = ".gemini/config/mcp_config.json";
+    m.write(file, &m.read(file).replace("host=a;", "host=b;"));
+    m.write(".claude.json", r#"{"mcpServers": {
+        "pg": {"command": "pg", "args": ["--apitoken", "summer-rain"], "env": {"PGPASSWORD": "summer-rain", "BASIC_AUTH": "admin:summer-rain"}},
+        "exa": {"command": "exa", "env": {"EXA_API_KEY": "${EXA_API_KEY:-summer-rain}"}}
+    }}"#);
+    let codex = m.read(".codex/config.toml");
+    m.write(
+        ".codex/config.toml",
+        &format!("notify = [\"push\", \"--token\", \"summer-rain\"]\n{codex}"),
+    );
+    m.write(
+        ".claude/settings.json",
+        r#"{"model": "opus", "env": {"A": "1", "PGPASSWORD": "summer-rain"}}"#,
+    );
+    for (name, file, text) in [
+        (
+            "s1",
+            "deploy.sh",
+            "#!/bin/sh\nexport DB_PASSWORD=summer-rain\n",
+        ),
+        ("s2", "run.py", "password = \"summer-rain\"\n"),
+        ("s3", ".netrc", "machine x password summer-rain\n"),
+    ] {
+        m.write(
+            &format!(".claude/skills/{name}/SKILL.md"),
+            "---\nname: s\n---\nSee docs.example.\n",
+        );
+        m.write(&format!(".claude/skills/{name}/{file}"), text);
+    }
+    let out = m.upload("d\na\nd\ny\n");
+    has(
+        &out,
+        &[
+            "MCP server exa  Set EXA_API_KEY in secrets.env",
+            "Setting notify = ***",
+            "Skill s1  skills/s1/deploy.sh line 2 looks like it has a password or token.",
+            "Skill s2  skills/s2/run.py line 1",
+            "Skill       s3",
+            "without .netrc",
+            "Uploaded 3 changes",
+        ],
+    );
+    let pushed = pushed(&m);
+    for secret in ["summer-rain", "letmein"] {
+        assert!(!out.contains(secret), "{secret} in {out}");
+        assert!(!pushed.contains(secret), "{secret} in {pushed}");
+    }
+    assert!(
+        m.repo("common/mcp.json")
+            .contains("host=b;user=u;pw=${DB_PASS}")
+    );
+    assert_eq!(
+        m.json(file)["mcpServers"]["pg"]["env"]["BASIC_AUTH"],
+        "admin:summer-rain"
+    );
+}
+
+#[test]
+fn a_syntax_error_does_not_show_the_line() {
+    let m = Machine::new();
+    m.secret();
+    m.init(&[]);
+    m.write(".codex/config.toml", "model = \"x\"\n[mcp_servers.a]\nhttp_headers = { Authorization = \"Bearer hunter2-secret }\n");
+    m.write(
+        ".config/opencode/opencode.json",
+        "{\"a\": \"hunter2-secret\", b: hunter2-secret }",
+    );
+    let out = m.fails(&["sync"])
+        + &m.upload("n\n")
+        + &m.fails(&["doctor"])
+        + &m.read(".local/state/agentcfg/state.json");
+    has(&out, &["Line 3 isn't valid TOML"]);
+    assert!(!out.contains("hunter2"), "{out}");
+}
+
+#[test]
+fn upload_refuses_edits_that_would_land_on_other_harnesses_or_profiles() {
+    let m = Machine::new();
+    m.secret();
+    m.allow_upload();
+    m.push(&[
+        (
+            "common/codex/config.toml",
+            "[mcp_servers.local]\nargs = [\"--codex\"]\n",
+        ),
+        (
+            "server/mcp.json",
+            r#"{"mcpServers": {"local": {"env": {"MODE": "server"}}}}"#,
+        ),
+    ]);
+    m.init(&["--profile", "server"]);
+    m.write(
+        ".codex/config.toml",
+        &m.read(".codex/config.toml")
+            .replace("\"--codex\"", "\"--codex\", \"--more\""),
+    );
+    let file = ".gemini/config/mcp_config.json";
+    let mut value = m.json(file);
+    value["mcpServers"]["local"]
+        .as_object_mut()
+        .unwrap()
+        .remove("env");
+    m.write(file, &value.to_string());
+    let before = m.log();
+    has(
+        &m.upload("a\ny\n"),
+        &[
+            "Edit mcp_servers.local in codex/config.toml in the config repo.",
+            "Several folders set local.env.MODE. Remove it in the config repo.",
+        ],
+    );
+    assert_eq!(m.log(), before);
+}
+
+#[test]
+fn ordinary_settings_and_skills_can_be_uploaded() {
+    let m = Machine::new();
+    m.write(
+        ".config/agentcfg/secrets.env",
+        "DOCS_TOKEN=s3cr3t-value\nDOCS_HOST=docs.example\nGH_USER=octo4\n",
+    );
+    m.allow_upload();
+    m.init(&[]);
+    m.write(
+        ".codex/config.toml",
+        &(m.read(".codex/config.toml")
+            + "
+[model_providers.router]
+base_url = \"https://router.example/v1\"
+env_key = \"OPENROUTER_API_KEY\"
+env_http_headers = { Authorization = \"ROUTER_AUTH\" }
+[storage]
+cli_auth_credentials_store = \"keyring\"
+"),
+    );
+    m.write(
+        ".claude/settings.json",
+        r#"{"model": "opus", "env": {"A": "1"},
+        "permissions": {"allow": ["mcp__7f3c9a1e-1b2c-4d5e-8f90-0123456789ab__search"]}}"#,
+    );
+    m.write(".claude/skills/web/SKILL.md", "---\nname: web\n---\nOpen http://localhost:5173/@vite/client or ask octo4 at docs.example.\n");
+    m.write(
+        ".claude/skills/web/package.json",
+        "{\n  \"cookie\": \"^0.6.0\",\n  \"key\": \"Enter\"\n}\n",
+    );
+    m.write(".claude/skills/web/run.py", "rows = sorted(rows, key=itemgetter(1))\ntoken = tokens[index1]\nurl = \"postgres://postgres:postgres@localhost:5432/app\"\n");
+    m.write(".claude.json", r#"{"mcpServers": {
+        "gh": {"url": "https://gh.example/mcp", "headers": {"X-MCP-Readonly": "true", "X-MCP-Toolsets": "repos,issues"}},
+        "pin": {"command": "uvx", "args": ["--from", "git+https://github.com/o/r@8f14e45fceea167a5a36dedd4bea25438f14e45f", "--pass-through", "all"],
+                "env": {"TEAM_ID": "7f3c9a1e-1b2c-4d5e-8f90-0123456789ab"}}
+    }}"#);
+    let out = m.upload("a\ny\n");
+    has(&out, &["Uploaded 6 changes"]);
+    assert!(
+        !out.contains("Can't be uploaded") && !out.contains("These values stay"),
+        "{out}"
+    );
+}
+
+#[test]
 fn no_harnesses_removes_everything_synced() {
     let m = Machine::new();
     m.secret();

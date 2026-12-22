@@ -83,7 +83,7 @@ If you change the value of a secret, the change isn't uploaded, because each mac
 
 - State that belongs to one machine, such as the trusted projects and approved tools of Codex.
 - Files that you deleted. The next sync brings them back. To remove something from all machines, delete it in the config repo.
-- Generated folders and `.env` files inside a skill, such as `node_modules`. The list of changes shows what is left out.
+- Hidden files, key files such as `*.pem`, and generated folders such as `node_modules`, inside a skill. The list of changes shows what is left out.
 
 ## Troubleshooting
 

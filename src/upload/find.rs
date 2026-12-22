@@ -3,7 +3,10 @@
 //! An edit in a synced file goes back to the repo file that the text or key came from. Skills, MCP
 //! servers and settings that only exist on this machine become new items.
 
-use super::secret::{check_for_secrets, is_reference, is_secret_name, looks_random, looks_secret};
+use super::secret::{
+    is_harmless, is_reference, is_secret_name, is_secret_setting, is_variable, secret_in_file,
+    secret_in_setting,
+};
 use super::server::{Names, Protector, Server, references};
 use super::{Accept, Action, Edit, Item};
 use crate::apply::{self, KeptEdit, State};
@@ -28,6 +31,8 @@ pub struct Finder<'a> {
     source: Source,
     plan: Plan,
     names: Names,
+    /// Names that the config repo already uses.
+    reserved: BTreeSet<String>,
 }
 
 /// A settings file of a harness, and the file in the repo that its keys belong to.
@@ -53,11 +58,13 @@ impl SettingsFile {
 
 impl<'a> Finder<'a> {
     pub fn new(paths: &'a Paths, config: &'a Config, secrets: &'a Secrets) -> Result<Self> {
+        let source = Source::open(paths, config)?;
         Ok(Finder {
             paths,
             config,
             secrets,
-            source: Source::open(paths, config)?,
+            reserved: source.referenced_names()?,
+            source,
             plan: Plan::build(paths, config, secrets)?,
             names: Names::default(),
         })
@@ -166,9 +173,8 @@ impl<'a> Finder<'a> {
             let problem = match &edit.action {
                 Action::Write { file, base } => {
                     let base = base.as_deref();
-                    check_for_secrets(&edit.rel, base, &file.bytes, self.secrets)
-                        .err()
-                        .map(|_| "It contains what looks like a password or token.".to_string())
+                    secret_in_file(&edit.rel, base, &file.bytes, self.secrets)
+                        .map(|place| format!("{place} looks like it has a password or token."))
                 }
                 Action::Set(key, value) => self
                     .secret_in(key, value)
@@ -188,17 +194,26 @@ impl<'a> Finder<'a> {
             Value::Object(map) => map.iter().find_map(|(name, value)| {
                 self.secret_in(&[key, std::slice::from_ref(name)].concat(), value)
             }),
-            Value::Array(items) => items.iter().find_map(|value| self.secret_in(key, value)),
+            Value::Array(items) => {
+                // In `["--token", "abc"]`, only the first part says what the second one is.
+                let whole = secret_in_setting(&value.to_string(), self.secrets);
+                let part = || items.iter().find_map(|value| self.secret_in(key, value));
+                if whole { Some(key.join(".")) } else { part() }
+            }
             Value::String(text) => {
                 let name = key.last().map(String::as_str).unwrap_or_default();
-                let named = is_secret_name(name) && !text.trim().is_empty() && !is_reference(text);
-                let line = Value::from(text.as_str()).to_string();
-                let found = named
-                    || looks_secret(text)
-                    || looks_random(text)
-                    || self.secrets.found_in(text).is_some()
-                    || check_for_secrets("a.json", None, line.as_bytes(), self.secrets).is_err();
-                found.then(|| key.join("."))
+                let inside = |group: &str| key.iter().rev().skip(1).any(|part| part == group);
+                // Variables and headers are often called just `KEY`.
+                let named = if ["env", "headers", "http_headers"].iter().any(|g| inside(g)) {
+                    is_secret_name(name)
+                } else {
+                    is_secret_setting(name)
+                };
+                let literal = !text.trim().is_empty()
+                    && !is_reference(text)
+                    && !is_harmless(text)
+                    && !is_variable(text);
+                ((named && literal) || secret_in_setting(text, self.secrets)).then(|| key.join("."))
             }
             _ => None,
         }
@@ -334,6 +349,16 @@ impl<'a> Finder<'a> {
                 let rel = format!("{folder}/hooks.json");
                 let layers = self.source.layers_with(&rel);
                 let value: Value = serde_json::from_slice(current).unwrap_or(Value::Null);
+                let other = value
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(key, _)| key.as_str());
+                let other: Vec<&str> = other.filter(|key| *key != "hooks").collect();
+                if !other.is_empty() {
+                    let names = clean(&other.join(", "));
+                    item.note += &paint(DIM, format!("  without {names}"));
+                }
                 match (&layers[..], value.get("hooks")) {
                     ([layer], Some(hooks)) => item.edits.push(Edit {
                         layer: Some(layer.clone()),
@@ -461,10 +486,36 @@ impl<'a> Finder<'a> {
             item.problem = Some(format!("Edit {parent}.{name} in {rel} in the config repo."));
             return Ok(());
         };
+        // The harness's own file can replace a part of the server for that harness alone. An edit of
+        // `mcp.json` would then change every other harness, and not this one.
+        if let Some((rel, parent)) = extra_place(agent) {
+            let parent = [parent, vec![name.to_string()]].concat();
+            let fields = [
+                "command",
+                "args",
+                "env",
+                "environment",
+                "url",
+                "headers",
+                "http_headers",
+            ];
+            let own = fields.iter().any(|field| {
+                let key = [parent.clone(), vec![field.to_string()]].concat();
+                self.layer_with(rel, &key).is_some()
+            });
+            if own {
+                item.problem = Some(format!(
+                    "Edit {} in {rel} in the config repo.",
+                    parent.join(".")
+                ));
+                return Ok(());
+            }
+        }
         let servers = self.source.servers()?;
         let repo = Server::read(Harness::Claude, servers.get(name).unwrap_or(&Value::Null))?;
         let mut protector = self.protector(name);
         let mut edits: Vec<Edit> = Vec::new();
+        let mut hidden = None;
         let mut set =
             |rel: &str, key: KeyPath, value: Option<Value>, layers: Vec<String>| match value {
                 Some(value) => edits.push(Edit {
@@ -472,6 +523,9 @@ impl<'a> Finder<'a> {
                     rel: rel.into(),
                     action: Action::Set(key, value),
                 }),
+                // Without the value in the profile, the common one would come back. Removing that
+                // one as well would change machines with another profile.
+                None if layers.len() > 1 => hidden = Some(key[1..].join(".")),
                 None => edits.extend(layers.into_iter().map(|layer| Edit {
                     layer: Some(layer),
                     rel: rel.into(),
@@ -557,6 +611,11 @@ impl<'a> Finder<'a> {
                 "Only a secret changed. Set {names} in {secrets} and sync."
             ));
         }
+        if let Some(key) = hidden {
+            item.problem = Some(format!(
+                "Several folders set {key}. Remove it in the config repo."
+            ));
+        }
         if protector.problem.is_some() {
             item.problem = protector.problem;
         }
@@ -570,6 +629,7 @@ impl<'a> Finder<'a> {
             server,
             known: self.secrets,
             names: &self.names,
+            reserved: &self.reserved,
             hooks: self.paths.hooks().to_string_lossy().into_owned(),
             new: Vec::new(),
             problem: None,
@@ -600,8 +660,11 @@ impl<'a> Finder<'a> {
                 // Claude Code and OpenCode can read variables of the shell. agentcfg can't, because
                 // it runs in the background.
                 let value = std::env::var(&name).ok();
-                let value =
-                    value.filter(|v| is_secret_name(&name) && !v.is_empty() && !v.contains('\n'));
+                let value = value.filter(|v| {
+                    let usable = !v.is_empty() && !v.contains('\n');
+                    // A value for a name that another server uses would start that server too.
+                    usable && is_secret_name(&name) && !self.reserved.contains(&name)
+                });
                 match value {
                     Some(value) => item.secrets.push((name, value)),
                     None => item.warnings.push(format!(
@@ -1264,14 +1327,7 @@ fn read_file(path: &Path) -> Result<File> {
 /// Reads a skill, and lists what it leaves out: files that a program generated, and files that hold
 /// secrets. Files that the repo already has are never left out.
 fn local_tree(root: &Path, synced: impl Fn(&Path) -> bool) -> Result<(Tree, Vec<String>)> {
-    const SKIP: &[&str] = &[
-        "node_modules",
-        "venv",
-        ".venv",
-        "__pycache__",
-        ".git",
-        ".DS_Store",
-    ];
+    const SKIP: &[&str] = &["node_modules", "venv", "__pycache__"];
     let mut out = Tree::new();
     let mut skipped = Vec::new();
     let mut size = 0;
@@ -1288,11 +1344,16 @@ fn local_tree(root: &Path, synced: impl Fn(&Path) -> bool) -> Result<(Tree, Vec<
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
+            // Hidden files are often private, such as `.netrc` and `.envrc`.
+            let private = [".pem", ".key", ".p12", ".pfx"]
+                .iter()
+                .any(|end| name.ends_with(end))
+                || name.starts_with("id_rsa")
+                || name.starts_with("id_ed25519");
             let skip = SKIP.contains(&&*name)
+                || name.starts_with('.')
                 || name.ends_with(".pyc")
-                || name == ".env"
-                || name.starts_with(".env.")
-                || name.contains(".agentcfg-");
+                || private;
             if skip && !synced(&rel) {
                 skipped.push(rel.to_string_lossy().into_owned());
                 continue;
