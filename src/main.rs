@@ -366,6 +366,8 @@ fn status(paths: &Paths) -> Result<bool> {
         return Ok(false);
     };
     let repo = Repo::open(&config, paths)?;
+    // Another command may have been stopped halfway.
+    repo.checkout(commit)?;
     let subject = repo.subject(commit).unwrap_or_default();
     println!("Commit           {} {subject}", &commit[..8]);
     println!(

@@ -61,16 +61,14 @@ impl State {
         self.files.contains_key(path)
     }
 
-    /// Records the current content of a file or folder as synced, because it was just uploaded. A
+    /// Records the uploaded content of a file or folder as synced. A
     /// small difference in layout then counts as an update and not as a local edit.
-    pub fn accept(&mut self, path: &Path, files: &[PathBuf]) {
+    pub fn accept(&mut self, path: &Path, files: &[(PathBuf, Vec<u8>)]) {
         if path.is_dir() {
             self.folders.insert(path.to_path_buf());
         }
-        for file in files {
-            if let Ok(bytes) = fs::read(file) {
-                self.files.insert(file.clone(), sha(&bytes));
-            }
+        for (file, bytes) in files {
+            self.files.insert(file.clone(), sha(bytes));
         }
     }
 }
@@ -167,6 +165,8 @@ pub enum KeptEdit {
     File {
         synced: Vec<u8>,
         current: Vec<u8>,
+        /// Whether the file can hold secrets.
+        private: bool,
     },
     /// The keys of a shared file. `old` is the synced value and `new` is the value on this machine.
     Keys(Vec<KeyChange>),
@@ -278,6 +278,7 @@ pub fn compare(plan: &Plan, state: &State) -> Outcome {
                             edit: KeptEdit::File {
                                 synced: file.bytes.clone(),
                                 current: bytes.clone(),
+                                private: file.mode == 0o600,
                             },
                         });
                     }
@@ -376,6 +377,15 @@ fn compare_shared(
         if !edited(&doc, table) {
             continue;
         }
+        // The edit is already what the repo wants, for example after an upload.
+        let mut wanted = values.iter().filter(|(key, _)| key.starts_with(table));
+        let mut gone = had_values.keys().filter(|key| {
+            key.starts_with(table) && !values.contains_key(**key) && doc.get(key).is_some()
+        });
+        if wanted.all(|(key, value)| doc.get(key).as_ref() == Some(value)) && gone.next().is_none()
+        {
+            continue;
+        }
         let wanted = values.iter().filter(|(key, _)| key.starts_with(table));
         let wanted: Vec<_> = wanted.map(|(key, value)| (key, sha_value(value))).collect();
         let before = had_values.iter().filter(|(key, _)| key.starts_with(table));
@@ -443,6 +453,36 @@ fn compare_shared(
         if kept.iter().any(|k| key.starts_with(&k.key)) {
             kept_keys.insert(key);
             continue;
+        }
+        // The user may have replaced a whole group of settings with a single value.
+        let group = (1..key.len())
+            .map(|end| key[..end].to_vec())
+            .find_map(|parent| {
+                let value = doc.get(&parent)?;
+                (!value.is_object() && had_values.contains_key(key)).then_some((parent, value))
+            });
+        if let Some((parent, current)) = group {
+            let inside = |k: &KeyPath| k.starts_with(&parent);
+            let now = values
+                .iter()
+                .filter(|(k, _)| inside(k))
+                .map(|(k, v)| (k, sha_value(v)));
+            let before = had_values.iter().filter(|(k, _)| inside(k));
+            if before.map(|(k, hash)| (*k, (*hash).clone())).eq(now) {
+                let mut synced = Value::Object(serde_json::Map::new());
+                for (k, v) in values.iter().filter(|(k, _)| inside(k)) {
+                    crate::doc::merge(&mut synced, nest(&k[parent.len()..], v.clone()));
+                    kept_keys.insert(k);
+                }
+                kept.push(KeyChange {
+                    key: parent,
+                    why: Why::LocalEdit,
+                    old: Some(synced),
+                    new: Some(current),
+                });
+                continue;
+            }
+            replaced = true;
         }
         if let (Some(current), Some(hash)) = (&old, had_values.get(key))
             && sha_value(value) == **hash
@@ -582,6 +622,16 @@ pub fn apply(paths: &Paths, plan: &Plan, outcome: &mut Outcome, state: &mut Stat
                     .problems
                     .push((change.path().to_path_buf(), format!("{e:#}")));
             }
+        }
+    }
+    // An editor may have made a file with secrets readable for others. The edit stays, but not that.
+    for kept in &outcome.kept {
+        if let KeptEdit::File { private: true, .. } = kept.edit
+            && let Ok(meta) = fs::metadata(&kept.path)
+            && meta.permissions().mode() & 0o077 != 0
+            && let Err(e) = fs::set_permissions(&kept.path, fs::Permissions::from_mode(0o600))
+        {
+            outcome.problems.push((kept.path.clone(), e.to_string()));
         }
     }
     let excess = state.overwritten.len().saturating_sub(20);

@@ -101,29 +101,31 @@ impl Secrets {
         self.values.insert(name, value);
     }
 
-    /// Returns the name of a secret whose value appears in the text. Short values are ignored,
-    /// because they also appear in ordinary text.
+    /// Returns the name of a secret whose value appears in the text.
     pub fn found_in(&self, text: &str) -> Option<&str> {
-        let mut long = self.values.iter().filter(|(_, value)| value.len() >= 8);
-        long.find(|(_, value)| text.contains(value.as_str()))
+        let mut values = self.values.iter();
+        values
+            .find(|(_, value)| !positions(text, value).is_empty())
             .map(|(name, _)| name.as_str())
     }
 
     /// Replaces the values of known secrets with `${NAME}`.
     pub fn to_references(&self, text: &str) -> String {
-        let mut long: Vec<_> = self
-            .values
-            .iter()
-            .filter(|(_, value)| value.len() >= 8)
-            .collect();
-        long.sort_by_key(|(_, value)| std::cmp::Reverse(value.len()));
-        long.iter().fold(text.to_string(), |text, (name, value)| {
-            text.replace(value.as_str(), &format!("${{{name}}}"))
-        })
+        let mut values: Vec<_> = self.values.iter().collect();
+        values.sort_by_key(|(_, value)| std::cmp::Reverse(value.len()));
+        let mut text = text.to_string();
+        for (name, value) in values {
+            for at in positions(&text, value).into_iter().rev() {
+                text.replace_range(at..at + value.len(), &format!("${{{name}}}"));
+            }
+        }
+        text
     }
 
     /// Adds secrets to the end of the file, and leaves the rest of it alone.
     pub fn append(file: &Path, new: &[(String, String)]) -> Result<()> {
+        // The file can be a link into a folder with other private files.
+        let file = &file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
         let mut text = match std::fs::read_to_string(file) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -155,6 +157,25 @@ impl Secrets {
             .iter()
             .fold(text.to_string(), |text, value| text.replace(value, "***"))
     }
+}
+
+/// Finds a secret in a text. A short value only counts as a whole word with a letter and a digit,
+/// because `secrets.env` can also hold ordinary words such as `fast`.
+fn positions(text: &str, value: &str) -> Vec<usize> {
+    let letter = value.chars().any(char::is_alphabetic);
+    let digit = value.chars().any(|c| c.is_ascii_digit());
+    let short = value.len() < 8;
+    if value.len() < 4 || (short && !(letter && digit)) {
+        return Vec::new();
+    }
+    let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    let found = text.match_indices(value).map(|(at, _)| at);
+    found
+        .filter(|at| {
+            let (before, after) = (&text[..*at], &text[at + value.len()..]);
+            !short || !(word(before.chars().next_back()) || word(after.chars().next()))
+        })
+        .collect()
 }
 
 pub fn is_name(name: &str) -> bool {

@@ -1,135 +1,13 @@
-//! Translates MCP servers from the format of a harness, and keeps secrets out of the config repo.
+//! Translates MCP servers from the format of a harness, and moves their secrets out.
 
+use super::secret::{is_reference, is_secret_name, looks_random, looks_secret};
 use crate::config::Harness;
 use crate::doc::{KeyPath, leaves};
-use crate::preview::clean;
 use crate::secrets::Secrets;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-
-/// The last check before anything is shown or sent. It looks only at new lines, because the repo
-/// may already contain something that looks like a secret.
-pub fn check_for_secrets(
-    file: &str,
-    old: Option<&[u8]>,
-    new: &[u8],
-    secrets: &Secrets,
-) -> Result<()> {
-    let (old, new) = (
-        String::from_utf8_lossy(old.unwrap_or_default()),
-        String::from_utf8_lossy(new),
-    );
-    let known: BTreeSet<&str> = old.lines().collect();
-    for line in new.lines().filter(|line| !known.contains(line)) {
-        if let Some(problem) = secret_problem(line, secrets) {
-            bail!(
-                "Couldn't upload {}, because it {problem}. Remove it and try again.",
-                clean(file)
-            );
-        }
-    }
-    Ok(())
-}
-
-pub fn secret_problem(text: &str, secrets: &Secrets) -> Option<String> {
-    if let Some(name) = secrets.found_in(text) {
-        return Some(format!("contains the value of {name} from secrets.env"));
-    }
-    looks_secret(text).then(|| "contains what looks like a password or token".to_string())
-}
-
-/// Recognizes the tokens of common services, private keys, and passwords inside URLs.
-fn looks_secret(text: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "sk-",
-        "sk_live_",
-        "rk_live_",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "ghr_",
-        "github_pat_",
-        "glpat-",
-        "xoxb-",
-        "xoxp-",
-        "xoxa-",
-        "xapp-",
-        "AKIA",
-        "ASIA",
-        "AIza",
-        "ya29.",
-        "npm_",
-        "pypi-",
-        "hf_",
-        "lin_api_",
-        "ntn_",
-        "ATATT",
-        "dop_v1_",
-        "SG.",
-        "eyJ",
-    ];
-    if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY") {
-        return true;
-    }
-    let part_of_token = |c: char| c.is_ascii_alphanumeric() || "_-.".contains(c);
-    let mut words = text.split(|c: char| !part_of_token(c));
-    if words.any(|word| {
-        let digits = word.bytes().filter(u8::is_ascii_digit).count();
-        word.len() >= 20 && digits >= 2 && PREFIXES.iter().any(|prefix| word.starts_with(prefix))
-    }) {
-        return true;
-    }
-    text.split([' ', '"', '\'', '`', '<', '>', '(', ')'])
-        .any(|word| {
-            let Some((_, rest)) = word.split_once("://") else {
-                return false;
-            };
-            let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
-            let login = host
-                .rsplit_once('@')
-                .and_then(|(login, _)| login.split_once(':'));
-            let query = rest
-                .split_once('?')
-                .map(|(_, query)| query)
-                .unwrap_or_default();
-            login.is_some_and(|(_, password)| !password.is_empty() && !password.contains('$'))
-                || query
-                    .split('&')
-                    .filter_map(|pair| pair.split_once('='))
-                    .any(|(name, value)| {
-                        is_secret_name(name) && value.len() >= 8 && !value.contains('$')
-                    })
-        })
-}
-
-/// Whether a setting, header or variable with this name usually holds a secret.
-pub fn is_secret_name(name: &str) -> bool {
-    let name = name.to_ascii_lowercase().replace('-', "_");
-    // These hold the path of a program that prints a secret, or a number.
-    if name.ends_with("helper") || name.contains("tokens") || name.contains("token_limit") {
-        return false;
-    }
-    [
-        "token",
-        "secret",
-        "password",
-        "passwd",
-        "credential",
-        "apikey",
-        "api_key",
-        "access_key",
-        "private_key",
-        "authorization",
-    ]
-    .iter()
-    .any(|word| name.contains(word))
-        || name.ends_with("_key")
-        || name.ends_with("_pat")
-        || name == "key"
-        || name == "auth"
-}
 
 /// An MCP server in a form that every harness shares.
 #[derive(Clone, Default, PartialEq, Debug)]
@@ -144,38 +22,40 @@ pub struct Server {
 }
 
 impl Server {
-    pub fn read(agent: Harness, value: &Value) -> Option<Server> {
-        let mut map = value.as_object()?.clone();
+    /// Fails if a part has an unexpected type, because the upload would leave that part out.
+    pub fn read(agent: Harness, value: &Value) -> Result<Server> {
+        let mut map = value.as_object().context("It must be an object.")?.clone();
         let mut take = |name: &str| map.shift_remove(name);
-        let text = |value: Option<Value>| value.and_then(|v| v.as_str().map(String::from));
-        let list = |value: Option<Value>| -> Vec<String> {
-            value
-                .and_then(|v| serde_json::from_value(v).ok())
-                .unwrap_or_default()
-        };
-        let table = |value: Option<Value>| -> BTreeMap<String, String> {
-            value
-                .and_then(|v| serde_json::from_value(v).ok())
-                .unwrap_or_default()
-        };
+        fn part<T: serde::de::DeserializeOwned + Default>(
+            name: &str,
+            value: Option<Value>,
+        ) -> Result<T> {
+            let Some(value) = value else {
+                return Ok(T::default());
+            };
+            serde_json::from_value(value)
+                .ok()
+                .with_context(|| format!("Its `{name}` must be text."))
+        }
         let mut server = Server::default();
         if agent == Harness::Opencode {
-            let mut words = list(take("command")).into_iter();
+            let mut words = part::<Vec<String>>("command", take("command"))?.into_iter();
             server.command = words.next();
             server.args = words.collect();
-            server.env = table(take("environment"));
+            server.env = part("environment", take("environment"))?;
         } else {
-            server.command = text(take("command"));
-            server.args = list(take("args"));
-            server.env = table(take("env"));
+            server.command = part("command", take("command"))?;
+            server.args = part("args", take("args"))?;
+            server.env = part("env", take("env"))?;
         }
-        server.url = text(take("serverUrl")).or_else(|| text(take("url")));
+        let url: Option<String> = part("url", take("url"))?;
+        server.url = part::<Option<String>>("serverUrl", take("serverUrl"))?.or(url);
         let headers = if agent == Harness::Codex {
             "http_headers"
         } else {
             "headers"
         };
-        server.headers = table(take(headers));
+        server.headers = part(headers, take(headers))?;
         match take("type") {
             Some(Value::String(kind))
                 if ["stdio", "http", "streamable-http", "local", "remote"].contains(&&*kind) => {}
@@ -200,8 +80,12 @@ impl Server {
                 map.shift_remove(name);
             }
         }
-        server.extra.extend(leaves(&Value::Object(map)));
-        (server.command.is_some() != server.url.is_some()).then_some(server)
+        let extra = Value::Object(map);
+        server.extra.extend(leaves(&extra));
+        if server.command.is_some() == server.url.is_some() {
+            bail!("It needs either a command or a URL.");
+        }
+        Ok(server)
     }
 
     pub fn standard(&self) -> Value {
@@ -239,90 +123,253 @@ impl Server {
     }
 }
 
-/// Moves secrets out of a server. Collects what has to be saved on this machine.
+/// Secrets that the items of one upload move out of the repo, by name. Two servers often use the same
+/// variable with different values, so a name belongs to one value only.
+pub type Names = RefCell<BTreeMap<String, String>>;
+
+/// Replaces what depends on this machine in the values of one MCP server.
 pub struct Protector<'a> {
     pub server: &'a str,
     pub known: &'a Secrets,
+    pub names: &'a Names,
+    /// The folder of the hook scripts on this machine.
+    pub hooks: String,
+    /// The secrets of this server that are not in `secrets.env` yet.
     pub new: Vec<(String, String)>,
+    pub problem: Option<String>,
+    /// Names in `secrets.env` whose value was changed in a harness file instead.
+    pub rotated: Vec<String>,
 }
 
 impl Protector<'_> {
-    pub fn plain(&self, value: &str) -> String {
-        self.known.to_references(value)
+    /// When the repo only has a reference here, the new value belongs in `secrets.env` and the
+    /// reference stays. Another name would break the server on every other machine.
+    fn rotated(&mut self, repo: Option<&str>, new: &str) -> bool {
+        let Some(repo) = repo else { return false };
+        let parts = repo.split_once("${").and_then(|(before, rest)| {
+            let (name, after) = rest.split_once('}')?;
+            (!after.contains("${") && !name.contains(":-")).then_some((before, name, after))
+        });
+        let Some((before, name, after)) = parts else {
+            return false;
+        };
+        let same = new.len() > before.len() + after.len()
+            && new.starts_with(before)
+            && new.ends_with(after);
+        if same && name != "AGENTCFG_HOOKS" {
+            self.rotated.push(name.to_string());
+        }
+        same && name != "AGENTCFG_HOOKS"
     }
 
-    pub fn named(&mut self, name: &str, value: &str, header: bool) -> String {
+    pub fn plain(&self, value: &str) -> String {
+        let value = value.replace(&self.hooks, "${AGENTCFG_HOOKS}");
+        self.known.to_references(&value)
+    }
+
+    /// Gives a secret a name, and returns the reference to it.
+    fn move_out(&mut self, wanted: &str, secret: &str) -> String {
+        if secret.contains("${") || secret.contains('\n') {
+            self.problem = Some(format!(
+                "Set {wanted} in secrets.env and use ${{{wanted}}} here first."
+            ));
+        }
+        let taken = |name: &String| {
+            let names = self.names.borrow();
+            let value = names.get(name).map(String::as_str).or(self.known.get(name));
+            value.is_some_and(|value| value != secret)
+        };
+        let server = upper(self.server);
+        let mut candidates = vec![wanted.to_string(), format!("{server}_{wanted}")];
+        candidates.extend((2..1000).map(|number| format!("{server}_{wanted}_{number}")));
+        let name = candidates.into_iter().find(|name| !taken(name));
+        let name = name.unwrap_or_else(|| wanted.to_string());
+        if self.known.get(&name).is_none() && !self.new.iter().any(|(known, _)| *known == name) {
+            self.names
+                .borrow_mut()
+                .insert(name.clone(), secret.to_string());
+            self.new.push((name.clone(), secret.to_string()));
+        }
+        format!("${{{name}}}")
+    }
+
+    /// `repo` is the text that the repo has for this value.
+    pub fn env(&mut self, name: &str, repo: Option<&str>, value: &str) -> String {
+        if self.rotated(repo, value) {
+            return repo.unwrap_or_default().to_string();
+        }
         let value = self.plain(value);
-        if value.contains("${") || value.is_empty() {
+        if value.is_empty() || is_reference(&value) {
             return value;
         }
-        if !is_secret_name(name) && !looks_secret(&value) {
+        if is_secret_name(name) || looks_secret(&value) || looks_random(&value) {
+            return self.move_out(&upper(name), &value);
+        }
+        value
+    }
+
+    /// Every header counts as secret, except for a few that never are.
+    pub fn header(&mut self, name: &str, repo: Option<&str>, value: &str) -> String {
+        if self.rotated(repo, value) {
+            return repo.unwrap_or_default().to_string();
+        }
+        let value = self.plain(value);
+        let lower = name.to_ascii_lowercase();
+        let harmless = [
+            "accept",
+            "accept-language",
+            "content-type",
+            "user-agent",
+            "cache-control",
+            "origin",
+        ];
+        if value.is_empty()
+            || is_reference(&value)
+            || harmless.contains(&&*lower)
+            || lower.ends_with("-version")
+        {
             return value;
+        }
+        let server = upper(self.server);
+        if lower != "authorization" {
+            return self.move_out(&format!("{server}_{}", upper(name)), &value);
         }
         // The word before a token, as in "Bearer abc", is not a secret.
-        let (scheme, secret) = match value.split_once(' ') {
-            Some((scheme, rest)) if header && scheme.chars().all(char::is_alphabetic) => {
-                (format!("{scheme} "), rest.trim_start().to_string())
+        match value.split_once(' ') {
+            Some((scheme, secret)) if scheme.chars().all(char::is_alphabetic) => {
+                let reference = self.move_out(&format!("{server}_TOKEN"), secret.trim_start());
+                format!("{scheme} {reference}")
             }
-            _ => (String::new(), value.clone()),
-        };
-        let clean_name = |text: &str| -> String {
-            let upper = text.to_ascii_uppercase();
-            upper
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                .collect()
-        };
-        let wanted = match (header, name.eq_ignore_ascii_case("authorization")) {
-            (true, true) => format!("{}_TOKEN", clean_name(self.server)),
-            (true, false) => format!("{}_{}", clean_name(self.server), clean_name(name)),
-            _ => clean_name(name),
-        };
-        let wanted = if wanted.starts_with(|c: char| c.is_ascii_digit()) {
-            format!("MCP_{wanted}")
-        } else {
-            wanted
-        };
-        let taken = |name: &str, new: &[(String, String)]| {
-            let earlier = new
-                .iter()
-                .find(|(n, _)| n == name)
-                .map(|(_, value)| value.as_str());
-            earlier
-                .or(self.known.get(name))
-                .is_some_and(|value| value != secret)
-        };
-        let mut candidates = vec![
-            wanted.clone(),
-            format!("{}_{wanted}", clean_name(self.server)),
-        ];
-        candidates.extend((2..100).map(|number| format!("{wanted}_{number}")));
-        let chosen = candidates
-            .into_iter()
-            .find(|name| !taken(name, &self.new))
-            .unwrap_or(wanted);
-        let saved = self.known.get(&chosen).is_some() || self.new.iter().any(|(n, _)| *n == chosen);
-        if !saved {
-            self.new.push((chosen.clone(), secret));
+            _ => self.move_out(&format!("{server}_TOKEN"), &value),
         }
-        format!("{scheme}${{{chosen}}}")
+    }
+
+    /// `before` is the argument in front, because `--token abc` has its name there.
+    pub fn arg(&mut self, before: Option<&str>, arg: &str) -> String {
+        let arg = self.plain(arg);
+        if arg.is_empty() || is_reference(&arg) {
+            return arg;
+        }
+        let flag = before.unwrap_or_default();
+        if ["-H", "--header"].contains(&flag)
+            && let Some((name, value)) = arg.split_once(':')
+        {
+            let value = self.header(name.trim(), None, value.trim());
+            return format!("{name}: {value}");
+        }
+        if let Some((name, value)) = arg.split_once('=')
+            && !name.contains("://")
+        {
+            let secret = is_secret_name(name) || looks_secret(value) || looks_random(value);
+            if !secret || value.is_empty() || is_reference(value) {
+                return arg;
+            }
+            let reference = self.move_out(&upper(name.trim_start_matches('-')), value);
+            return format!("{name}={reference}");
+        }
+        if !arg.starts_with('-')
+            && flag.starts_with('-')
+            && !flag.contains('=')
+            && is_secret_name(flag)
+        {
+            let name = upper(flag.trim_start_matches('-'));
+            return self.move_out(&format!("{}_{name}", upper(self.server)), &arg);
+        }
+        if looks_secret(&arg) || looks_random(&arg) {
+            return self.move_out(&format!("{}_SECRET", upper(self.server)), &arg);
+        }
+        arg
+    }
+
+    /// Some services put the secret in the path, so a suspicious URL moves out as a whole.
+    pub fn url(&mut self, repo: Option<&str>, url: &str) -> String {
+        if self.rotated(repo, url) {
+            return repo.unwrap_or_default().to_string();
+        }
+        let url = self.plain(url);
+        if !is_reference(&url) && (looks_secret(&url) || looks_random(&url)) {
+            return self.move_out(&format!("{}_URL", upper(self.server)), &url);
+        }
+        url
+    }
+
+    /// Protects the arguments. An argument that did not change since the last sync keeps the text
+    /// that it has in the repo.
+    pub fn args(&mut self, synced: &[String], repo: &[String], new: &[String]) -> Vec<String> {
+        let mut kept: Vec<Option<&String>> = vec![None; new.len()];
+        if synced.len() == repo.len() {
+            for op in similar::capture_diff_slices(similar::Algorithm::Myers, synced, new) {
+                match op {
+                    similar::DiffOp::Equal {
+                        old_index,
+                        new_index,
+                        len,
+                    } => {
+                        for offset in 0..len {
+                            kept[new_index + offset] = Some(&repo[old_index + offset]);
+                        }
+                    }
+                    similar::DiffOp::Replace {
+                        old_index,
+                        old_len,
+                        new_index,
+                        new_len,
+                    } if old_len == new_len => {
+                        for offset in 0..new_len {
+                            let text = &repo[old_index + offset];
+                            if self.rotated(Some(text), &new[new_index + offset]) {
+                                kept[new_index + offset] = Some(text);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (index, arg) in new.iter().enumerate() {
+            let before = index.checked_sub(1).map(|index| new[index].as_str());
+            out.push(match kept[index] {
+                Some(repo) => repo.clone(),
+                None => self.arg(before, arg),
+            });
+        }
+        out
     }
 
     pub fn server(&mut self, server: &mut Server) {
-        for value in server
-            .command
-            .iter_mut()
-            .chain(&mut server.args)
-            .chain(&mut server.url)
-        {
-            *value = self.plain(value);
+        if let Some(command) = &mut server.command {
+            *command = self.plain(command);
         }
+        if let Some(url) = &mut server.url {
+            *url = self.url(None, url);
+        }
+        server.args = self.args(&[], &[], &server.args);
         for (name, value) in &mut server.env {
-            *value = self.named(name, value, false);
+            *value = self.env(name, None, value);
         }
         for (name, value) in &mut server.headers {
-            *value = self.named(name, value, true);
+            *value = self.header(name, None, value);
         }
+    }
+}
+
+/// Turns a name into one that `secrets.env` accepts.
+fn upper(text: &str) -> String {
+    let name: String = text
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if name.starts_with(|c: char| c.is_ascii_digit()) {
+        format!("MCP_{name}")
+    } else {
+        name
     }
 }
 
@@ -337,81 +384,150 @@ pub fn references(value: &Value) -> BTreeSet<String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn recognizes_secrets() {
-        for text in [
-            "token ghp_abcdefghijklmnop1234567890",
-            "[\"--key\",\"sk-proj-abc123def456ghi789\"]",
-            "-----BEGIN OPENSSH PRIVATE KEY-----",
-            "https://me:hunter2@example.com/x",
-            "https://x.example/mcp?api_key=abcdef123",
-        ] {
-            assert!(looks_secret(text), "{text}");
-        }
-        for text in [
-            "ask-questions-about-the-task-list-2024",
-            "sk-learn is a library",
-            "https://example.com/mcp?mode=fast&token=${T}",
-            "ssh://git@github.com:22/x",
-            "npm_config_registry",
-            "8f14e45fceea167a5a36dedd4bea2543",
-        ] {
-            assert!(!looks_secret(text), "{text}");
-        }
-        for name in [
-            "GITHUB_TOKEN",
-            "apiKey",
-            "X-Api-Key",
-            "Authorization",
-            "db_password",
-            "AWS_SECRET_ACCESS_KEY",
-        ] {
-            assert!(is_secret_name(name), "{name}");
-        }
-        for name in [
-            "apiKeyHelper",
-            "maxTokens",
-            "model_auto_compact_token_limit",
-            "keybindings",
-            "author",
-            "MODE",
-        ] {
-            assert!(!is_secret_name(name), "{name}");
-        }
+    fn strings<const N: usize>(items: [&str; N]) -> Vec<String> {
+        items.map(String::from).to_vec()
     }
 
     #[test]
     fn server_secrets_get_names() {
         let mut known = Secrets::default();
         known.insert("SHARED".into(), "shared-value-1".into());
+        known.insert("SHORT".into(), "pa55wd".into());
         known.insert("API_KEY".into(), "other".into());
+        let names = Names::default();
         let mut protector = Protector {
             server: "my-srv",
             known: &known,
+            names: &names,
+            hooks: "/home/me/hooks".into(),
             new: Vec::new(),
+            problem: None,
+            rotated: Vec::new(),
+        };
+        let map = |items: &[(&str, &str)]| -> BTreeMap<String, String> {
+            items
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
         };
         let mut server = Server {
-            command: Some("run".into()),
-            args: vec!["--x=shared-value-1".into()],
-            env: [("API_KEY", "abc"), ("MODE", "fast"), ("T", "${ALREADY}")]
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .into(),
-            headers: [("Authorization", "Bearer tok"), ("X-Api-Key", "k 1")]
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .into(),
+            command: Some("/home/me/hooks/run".into()),
+            args: strings([
+                "--x=shared-value-1",
+                "pa55wd",
+                "-e",
+                "GH_TOKEN=abc",
+                "--api-key",
+                "k3y",
+                "--mode",
+                "fast",
+                "-H",
+                "Cookie: a=b",
+            ]),
+            env: map(&[
+                ("API_KEY", "abc"),
+                ("MODE", "fast"),
+                ("T", "${ALREADY}"),
+                ("DB_PASS", "x"),
+            ]),
+            url: Some("https://x.example/s/Zk3kq9Xw2LmN8vRt5YpB1c/mcp".into()),
+            headers: map(&[
+                ("Authorization", "Bearer tok"),
+                ("X-Team", "k 1"),
+                ("Accept", "text/plain"),
+            ]),
             ..Server::default()
         };
         protector.server(&mut server);
-        assert_eq!(server.args, ["--x=${SHARED}"]);
-        assert_eq!(server.env["API_KEY"], "${MY_SRV_API_KEY}");
+        assert_eq!(server.command.unwrap(), "${AGENTCFG_HOOKS}/run");
+        assert_eq!(
+            server.args,
+            strings([
+                "--x=${SHARED}",
+                "${SHORT}",
+                "-e",
+                "GH_TOKEN=${GH_TOKEN}",
+                "--api-key",
+                "${MY_SRV_API_KEY}",
+                "--mode",
+                "fast",
+                "-H",
+                "Cookie: ${MY_SRV_COOKIE}",
+            ])
+        );
+        assert_eq!(server.url.unwrap(), "${MY_SRV_URL}");
+        let env = map(&[
+            ("API_KEY", "${MY_SRV_API_KEY_2}"),
+            ("MODE", "fast"),
+            ("T", "${ALREADY}"),
+            ("DB_PASS", "${DB_PASS}"),
+        ]);
+        assert_eq!(server.env.len(), env.len());
         assert_eq!(server.env["MODE"], "fast");
         assert_eq!(server.env["T"], "${ALREADY}");
+        assert_eq!(server.env["DB_PASS"], "${DB_PASS}");
+        assert!(
+            server.env["API_KEY"].starts_with("${MY_SRV_"),
+            "{}",
+            server.env["API_KEY"]
+        );
+        assert_ne!(
+            server.env["API_KEY"], "${MY_SRV_API_KEY}",
+            "it has another value than --api-key"
+        );
         assert_eq!(server.headers["Authorization"], "Bearer ${MY_SRV_TOKEN}");
-        let new: Vec<&str> = protector
-            .new
-            .iter()
-            .map(|(name, _)| name.as_str())
-            .collect();
-        assert_eq!(new, ["MY_SRV_API_KEY", "MY_SRV_TOKEN", "MY_SRV_X_API_KEY"]);
+        assert_eq!(server.headers["X-Team"], "${MY_SRV_X_TEAM}");
+        assert_eq!(server.headers["Accept"], "text/plain");
+        assert_eq!(protector.problem, None);
+    }
+
+    #[test]
+    fn unchanged_arguments_keep_their_text() {
+        let (known, names) = (Secrets::default(), Names::default());
+        let mut protector = Protector {
+            server: "s",
+            known: &known,
+            names: &names,
+            hooks: "/hooks".into(),
+            new: Vec::new(),
+            problem: None,
+            rotated: Vec::new(),
+        };
+        let args = protector.args(
+            &strings(["--token", "x", "--mode", "fast"]),
+            &strings(["--token", "${TOK}", "--mode", "${MODE:-fast}"]),
+            &strings(["--token", "x", "--verbose", "--mode", "fast"]),
+        );
+        assert_eq!(
+            args,
+            strings(["--token", "${TOK}", "--verbose", "--mode", "${MODE:-fast}"])
+        );
+        let args = protector.args(
+            &strings(["--token", "x", "--mode", "fast"]),
+            &strings(["--token", "${TOK}", "--mode", "${MODE:-fast}"]),
+            &strings(["--token", "y", "--mode", "slow"]),
+        );
+        assert_eq!(args, strings(["--token", "${TOK}", "--mode", "slow"]));
+        assert_eq!(protector.rotated, ["TOK"]);
+        assert_eq!(
+            protector.header("Authorization", Some("Bearer ${A}"), "Bearer new"),
+            "Bearer ${A}"
+        );
+        assert!(protector.new.is_empty());
+    }
+
+    #[test]
+    fn a_server_that_cannot_be_read_in_full_is_refused() {
+        let read = |value| Server::read(Harness::Codex, &value);
+        assert!(read(json!({"command": "a", "args": ["x"]})).is_ok());
+        for value in [
+            json!({"command": "a", "args": ["--port", 8080]}),
+            json!({"command": "a", "env": {"A": 1}}),
+            json!({"command": ["a"]}),
+            json!({"command": "a", "url": "b"}),
+            json!({}),
+        ] {
+            assert!(read(value.clone()).is_err(), "{value}");
+        }
     }
 }

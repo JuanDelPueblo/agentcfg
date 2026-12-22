@@ -1117,6 +1117,379 @@ fn upload_signs_when_the_machines_need_it() {
     assert!(m.ok(&["sync"]).contains("Up to date"));
 }
 
+/// Everything that git has in the remote, in every commit and message.
+fn pushed(m: &Machine) -> String {
+    let log = Command::new("git")
+        .args(["log", "-p", "--format=%B"])
+        .current_dir(m.remote())
+        .output();
+    all(&log.unwrap())
+}
+
+/// Installs a script that the remote runs during a push.
+fn remote_hook(m: &Machine, name: &str, script: &str) {
+    let hook = m.remote().join(".git/hooks").join(name);
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn upload_never_sends_or_shows_a_secret() {
+    let m = Machine::new();
+    m.secret();
+    m.allow_upload();
+    m.init(&[]);
+    m.write(".claude.json", r#"{"mcpServers": {
+        "gh": {"command": "docker", "args": ["run", "-e", "GITHUB_TOKEN=0123456789abcdef-1", "img"]},
+        "exa": {"command": "exa", "args": ["--api-key", "shortkey-2", "--mode", "fast"]},
+        "zap": {"url": "https://mcp.example/s/Zk3kq9Xw2LmN8vRt5YpB1c33333/mcp"},
+        "cookie": {"url": "https://c.example/mcp", "headers": {"Cookie": "session=secret-4", "Accept": "text/plain"}},
+        "db": {"command": "db", "env": {"DB_PASS": "secret-5", "DATABASE_URL": "postgres://app:S3cr$tsecret-6@h/x", "LOG": "1"}},
+        "hook": {"command": "h", "env": {"SLACK": "https://hooks.slack.com/services/T0/B0/secret-7"}},
+        "one": {"command": "one", "env": {"API_KEY": "secret-8"}},
+        "two": {"command": "two", "env": {"API_KEY": "secret-9"}}
+    }}"#);
+    m.write(".gemini/config/mcp_config.json", &m.read(".gemini/config/mcp_config.json").replacen(
+        "\"mcpServers\": {",
+        "\"mcpServers\": {\"auth\": {\"serverUrl\": \"https://a.example\", \"oauth\": {\"clientSecret\": \"secret-10\"}},",
+        1,
+    ));
+    m.write(".claude/settings.json", r#"{"model": "opus", "env": {"A": "1", "DB_PASSWORD": "pw-11"},
+        "hooks": {"Stop": [{"hooks": [{"type": "http", "url": "https://x", "headers": {"Authorization": "Bearer secret-12"}}]}]},
+        "statusLine": {"type": "command", "command": "curl -H 'X-Api-Key: secret-13' x"}}"#);
+    m.write(".claude/skills/cfg/SKILL.md", SKILL);
+    m.write(
+        ".claude/skills/cfg/config.json",
+        r#"{"api_key": "secret-14"}"#,
+    );
+    let secrets = ["def-1", "key-2", "c33333", "secret-", "pw-11", "S3cr"];
+    let out = m.upload("d\na\nd\ny\n");
+    has(
+        &out,
+        &[
+            "mcp.json doesn't support `oauth.clientSecret`.",
+            "Setting env.DB_PASSWORD = ***",
+            "Skill cfg",
+            "Uploaded 8 changes",
+        ],
+    );
+    let pushed = pushed(&m);
+    for secret in secrets {
+        assert!(!out.contains(secret), "{secret} in {out}");
+        assert!(!pushed.contains(secret), "{secret} in {pushed}");
+    }
+    let servers = &m.repo_json("common/mcp.json")["mcpServers"];
+    assert_eq!(
+        servers["gh"]["args"],
+        json!(["run", "-e", "GITHUB_TOKEN=${GITHUB_TOKEN}", "img"])
+    );
+    assert_eq!(
+        servers["exa"]["args"],
+        json!(["--api-key", "${EXA_API_KEY}", "--mode", "fast"])
+    );
+    assert_eq!(servers["zap"]["url"], "${ZAP_URL}");
+    assert_eq!(
+        servers["cookie"]["headers"],
+        json!({"Cookie": "${COOKIE_COOKIE}", "Accept": "text/plain"})
+    );
+    assert_eq!(servers["db"]["env"]["LOG"], "1");
+    // Two servers with the same variable name keep their own values.
+    let opencode = m.json(".config/opencode/opencode.json");
+    let env = |name: &str| opencode["mcp"]["servers"][name]["environment"].clone();
+    assert_eq!(env("one")["API_KEY"], "secret-8");
+    assert_eq!(env("two")["API_KEY"], "secret-9");
+    assert_eq!(
+        env("db")["DATABASE_URL"],
+        "postgres://app:S3cr$tsecret-6@h/x"
+    );
+    assert_eq!(
+        opencode["mcp"]["servers"]["zap"]["url"],
+        "https://mcp.example/s/Zk3kq9Xw2LmN8vRt5YpB1c33333/mcp"
+    );
+}
+
+#[test]
+fn upload_keeps_the_references_of_a_server() {
+    let m = Machine::new();
+    m.allow_upload();
+    m.write(".config/agentcfg/secrets.env", "TOK=pa55wd\n");
+    m.push(&[("common/mcp.json", r#"{"mcpServers": {"srv": {"command": "srv",
+        "args": ["--token", "${TOK}", "--dir", "${AGENTCFG_HOOKS}/data", "--mode", "${MODE:-fast}"]}}}"#),
+        ("common/codex/config.toml", "model = \"gpt\"\n")]);
+    m.init(&[]);
+    let file = ".gemini/config/mcp_config.json";
+    m.write(
+        file,
+        &m.read(file)
+            .replace("\"--mode\"", "\"--verbose\", \"--mode\""),
+    );
+    has(&m.upload("1\ny\n"), &["Uploaded 1 change"]);
+    assert_eq!(
+        m.repo_json("common/mcp.json")["mcpServers"]["srv"]["args"],
+        json!([
+            "--token",
+            "${TOK}",
+            "--dir",
+            "${AGENTCFG_HOOKS}/data",
+            "--verbose",
+            "--mode",
+            "${MODE:-fast}"
+        ])
+    );
+
+    // A new token belongs in secrets.env, where every machine has its own.
+    m.write(file, &m.read(file).replace("pa55wd", "n3w-pw"));
+    let out = m.upload("1\ny\n");
+    has(
+        &out,
+        &["Only a secret changed. Set TOK in ~/.config/agentcfg/secrets.env and sync."],
+    );
+    assert!(!out.contains("n3w-pw"), "{out}");
+    m.write(".config/agentcfg/secrets.env", "TOK=n3w-pw\n");
+    m.ok(&["sync"]);
+    has(&m.read(".codex/config.toml"), &["n3w-pw"]);
+}
+
+#[test]
+fn an_edit_during_an_upload_is_kept() {
+    let m = Machine::new();
+    m.secret();
+    m.allow_upload();
+    m.init(&[]);
+    m.write(
+        ".claude/CLAUDE.md",
+        &(m.read(".claude/CLAUDE.md") + "first\n"),
+    );
+    // The remote edits the file in the middle of the upload, like a person who keeps typing.
+    remote_hook(
+        &m,
+        "pre-receive",
+        &format!("echo second >> '{}'", m.path(".claude/CLAUDE.md").display()),
+    );
+    has(&m.upload("1\ny\n"), &["Uploaded 1 change"]);
+    assert!(m.read(".claude/CLAUDE.md").ends_with("first\nsecond\n"));
+    assert!(m.ok(&["sync"]).contains("Kept 1 local edit"));
+}
+
+#[test]
+fn a_secret_is_saved_before_the_push() {
+    let m = Machine::new();
+    m.secret();
+    m.allow_upload();
+    m.init(&[]);
+    m.write(
+        ".codex/config.toml",
+        &(m.read(".codex/config.toml")
+            + "
+[mcp_servers.new]
+url = \"https://n.example/mcp\"
+http_headers = { Authorization = \"Bearer new-t0ken\" }
+"),
+    );
+    // If the upload stopped right after the push, only what the remote sees here would be left.
+    let (from, to) = (m.path(".config/agentcfg/secrets.env"), m.path("seen"));
+    remote_hook(
+        &m,
+        "pre-receive",
+        &format!("cp '{}' '{}'", from.display(), to.display()),
+    );
+    has(&m.upload("1\ny\n"), &["Uploaded 1 change"]);
+    has(
+        &m.read("seen"),
+        &["DOCS_TOKEN=s3cr3t-value\nNEW_TOKEN=new-t0ken\n"],
+    );
+    has(&m.repo("common/mcp.json"), &["Bearer ${NEW_TOKEN}"]);
+}
+
+#[test]
+fn a_partial_upload_backs_up_the_rest_of_a_generated_file() {
+    let m = Machine::new();
+    m.secret();
+    m.allow_upload();
+    m.init(&[]);
+    let file = ".claude/skills/agentcfg/.mcp.json";
+    let mut value = m.json(file);
+    value["mcpServers"]["local"]["args"] = json!(["--y"]);
+    value["mcpServers"]["mine"] = json!({"command": "mine"});
+    m.write(file, &value.to_string());
+    fs::set_permissions(m.path(file), fs::Permissions::from_mode(0o644)).unwrap();
+    m.ok(&["sync"]);
+    assert_eq!(m.mode(file), 0o600, "it holds a secret");
+    let out = m.upload("1\ny\n");
+    has(&out, &["MCP server  mine", "Uploaded 1 change"]);
+    assert_eq!(
+        m.repo_json("common/mcp.json")["mcpServers"]["local"]["args"],
+        json!(["--y"])
+    );
+    assert!(
+        m.backups()
+            .iter()
+            .any(|p| fs::read_to_string(p).unwrap().contains("mine"))
+    );
+}
+
+#[test]
+fn line_endings_do_not_move_instructions() {
+    let m = Machine::new();
+    m.secret();
+    m.allow_upload();
+    m.init(&["--profile", "server"]);
+    let text = m
+        .read(".claude/CLAUDE.md")
+        .replace("be brief", "be brief\nnew")
+        .replace('\n', "\r\n");
+    m.write(".claude/CLAUDE.md", &text);
+    has(&m.upload("a\ny\n"), &["Uploaded 1 change"]);
+    assert_eq!(m.repo("common/AGENTS.md"), "be brief\nnew\n");
+    assert_eq!(m.repo("server/AGENTS.md"), "no gui\n");
+}
+
+#[test]
+fn an_edit_of_a_profile_server_stays_in_the_profile() {
+    let m = Machine::new();
+    m.secret();
+    m.allow_upload();
+    m.push(&[(
+        "server/mcp.json",
+        r#"{"mcpServers": {"local": {"command": "srv2", "args": ["--z"]}}}"#,
+    )]);
+    m.init(&["--profile", "server"]);
+    let common = m.repo("common/mcp.json");
+    let file = ".gemini/config/mcp_config.json";
+    let mut value = m.json(file);
+    value["mcpServers"]["local"] =
+        json!({"command": "srv2", "args": ["--z", "--v"], "env": {"MODE": "slow"}});
+    m.write(file, &value.to_string());
+    has(
+        &m.upload("a\ny\n"),
+        &["~ server/mcp.json", "Uploaded 1 change"],
+    );
+    assert_eq!(m.repo("common/mcp.json"), common);
+    assert_eq!(
+        m.repo_json("server/mcp.json")["mcpServers"]["local"],
+        json!({"command": "srv2", "args": ["--z", "--v"], "env": {"MODE": "slow"}})
+    );
+    assert!(m.ok(&["sync"]).contains("Up to date"));
+}
+
+#[test]
+fn codex_approvals_survive_an_upload_and_the_same_change_in_the_repo() {
+    let m = Machine::new();
+    m.secret();
+    m.allow_upload();
+    m.init(&[]);
+    let approval = "\n[mcp_servers.docs.tools.find]\napproval_mode = \"approve\"\n";
+    let edit = |from: &str, to: &str| m.read(".codex/config.toml").replace(from, to);
+    m.write(
+        ".codex/config.toml",
+        &(edit("docs.example/mcp", "docs.example/v2") + approval),
+    );
+    has(&m.upload("a\ny\n"), &["Uploaded 1 change"]);
+    has(&m.read(".codex/config.toml"), &["approval_mode"]);
+    m.write(
+        ".codex/config.toml",
+        &edit("docs.example/v2", "docs.example/v3"),
+    );
+    let mcp = m
+        .repo("common/mcp.json")
+        .replace("docs.example/v2", "docs.example/v3");
+    m.push(&[("common/mcp.json", &mcp)]);
+    m.ok(&["sync"]);
+    has(
+        &m.read(".codex/config.toml"),
+        &["approval_mode", "docs.example/v3"],
+    );
+    assert!(!m.ok(&["status"]).contains("Local edits that were replaced"));
+}
+
+#[test]
+fn a_group_of_settings_replaced_by_one_value_is_an_edit() {
+    let m = Machine::new();
+    m.secret();
+    m.allow_upload();
+    let file = ".config/opencode/opencode.json";
+    m.push(&[(
+        "common/opencode/opencode.json",
+        r#"{"permission": {"edit": "ask", "bash": "ask"}}"#,
+    )]);
+    m.init(&[]);
+    let mut value = m.json(file);
+    value["permission"] = json!("allow");
+    m.write(file, &value.to_string());
+    assert!(m.ok(&["sync"]).contains("Kept 1 local edit"));
+    assert_eq!(m.json(file)["permission"], "allow");
+    has(&m.upload("1\ny\n"), &["Uploaded 1 change"]);
+    assert_eq!(
+        m.repo_json("common/opencode/opencode.json"),
+        json!({"permission": "allow"})
+    );
+
+    value["permission"] = json!({"edit": "deny"});
+    m.write(file, &value.to_string());
+    m.push(&[("common/opencode/opencode.json", r#"{"permission": "deny"}"#)]);
+    m.ok(&["sync"]);
+    assert_eq!(m.json(file)["permission"], "deny");
+    assert!(
+        m.backups()
+            .iter()
+            .any(|p| fs::read_to_string(p).unwrap().contains("\"edit\""))
+    );
+}
+
+#[test]
+fn upload_leaves_nothing_out_silently() {
+    let m = Machine::new();
+    m.secret();
+    m.allow_upload();
+    m.push(&[
+        ("common/skills/a/dist/x.js", "1\n"),
+        ("common/skills/a/.hidden", "1\n"),
+    ]);
+    m.init(&[]);
+    m.write(".claude/skills/a/dist/x.js", "2\n");
+    m.write(".claude/skills/a/.hidden", "2\n");
+    m.write(".claude/skills/b/SKILL.md", SKILL);
+    m.write(".claude/skills/b/dist/run.js", "run\n");
+    m.write(".claude/skills/b/.env", "X=1\n");
+    m.write(".claude/skills/b/node_modules/x/i.js", "x\n");
+    let hooks = m
+        .read(".codex/hooks.json")
+        .replace("hooks/run.sh", "hooks/guard.sh");
+    m.write(".codex/hooks.json", &hooks);
+    let guard = m.path(".local/share/agentcfg/hooks/guard.sh");
+    fs::write(&guard, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&guard, fs::Permissions::from_mode(0o755)).unwrap();
+    m.write(".claude.json", r#"{"mcpServers": {"n": {"command": "n", "args": ["--port", 8080]}, "my.srv": {"command": "x"}}}"#);
+    let out = m.upload("a\ny\n");
+    has(
+        &out,
+        &[
+            "without .env, node_modules",
+            "MCP server n  Its `args` must be text.",
+            "MCP server my.srv  Rename it.",
+            "+ common/hooks/guard.sh",
+            "Uploaded 3 changes",
+        ],
+    );
+    assert_eq!(m.repo("common/skills/a/dist/x.js"), "2\n");
+    assert_eq!(m.repo("common/skills/a/.hidden"), "2\n");
+    assert_eq!(m.repo("common/skills/b/dist/run.js"), "run\n");
+    assert!(
+        m.repo("common/codex/hooks.json")
+            .contains("${AGENTCFG_HOOKS}/guard.sh")
+    );
+    assert!(!m.ok(&["sync"]).contains("Kept"));
+
+    fs::remove_file(m.path(".claude.json")).unwrap();
+    m.write(".codex/config.toml", "a = = 1");
+    let out = m.upload("");
+    assert!(
+        out.contains(".codex/config.toml: Couldn't read it") && !out.contains("matches"),
+        "{out}"
+    );
+}
+
 #[test]
 fn no_harnesses_removes_everything_synced() {
     let m = Machine::new();

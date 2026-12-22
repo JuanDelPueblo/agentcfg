@@ -242,6 +242,9 @@ impl Source {
     pub fn servers(&self) -> Result<Map<String, Value>> {
         let mut out: Map<String, Value> = Map::new();
         for value in self.parse("mcp.json")? {
+            if value.as_object().is_some_and(Map::is_empty) {
+                continue;
+            }
             let servers = value.get("mcpServers").and_then(Value::as_object).context(
                 "Couldn't read mcp.json. Put the servers inside an `mcpServers` object.",
             )?;

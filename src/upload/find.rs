@@ -3,10 +3,9 @@
 //! An edit in a synced file goes back to the repo file that the text or key came from. Skills, MCP
 //! servers and settings that only exist on this machine become new items.
 
-use super::server::{
-    Protector, Server, check_for_secrets, is_secret_name, references, secret_problem,
-};
-use super::{Action, Edit, Item};
+use super::secret::{check_for_secrets, is_reference, is_secret_name, looks_random, looks_secret};
+use super::server::{Names, Protector, Server, references};
+use super::{Accept, Action, Edit, Item};
 use crate::apply::{self, KeptEdit, State};
 use crate::config::{Config, Harness, Paths};
 use crate::count;
@@ -28,6 +27,7 @@ pub struct Finder<'a> {
     secrets: &'a Secrets,
     source: Source,
     plan: Plan,
+    names: Names,
 }
 
 /// A settings file of a harness, and the file in the repo that its keys belong to.
@@ -41,6 +41,16 @@ struct SettingsFile {
     skip: &'static [&'static str],
 }
 
+impl SettingsFile {
+    /// Whether the file can be parsed, or doesn't exist.
+    fn readable(&self) -> bool {
+        let Ok(text) = std::fs::read_to_string(&self.path) else {
+            return !self.path.exists();
+        };
+        Doc::parse(self.format, &text).is_ok()
+    }
+}
+
 impl<'a> Finder<'a> {
     pub fn new(paths: &'a Paths, config: &'a Config, secrets: &'a Secrets) -> Result<Self> {
         Ok(Finder {
@@ -49,12 +59,20 @@ impl<'a> Finder<'a> {
             secrets,
             source: Source::open(paths, config)?,
             plan: Plan::build(paths, config, secrets)?,
+            names: Names::default(),
         })
     }
 
-    pub fn find(&self, state: &State) -> Result<Vec<Item>> {
+    /// Returns the changes, and the files that could not be read.
+    pub fn find(&self, state: &State) -> Result<(Vec<Item>, Vec<String>)> {
         let mut items = Vec::new();
-        for kept in apply::compare(&self.plan, state).kept {
+        let outcome = apply::compare(&self.plan, state);
+        let mut problems: Vec<String> = outcome
+            .problems
+            .iter()
+            .map(|(path, problem)| format!("{}: {problem}", self.paths.show(path)))
+            .collect();
+        for kept in outcome.kept {
             let label = kept
                 .path
                 .ancestors()
@@ -84,9 +102,59 @@ impl<'a> Finder<'a> {
         new.extend(self.new_files(state)?);
         items.extend(new);
         for item in &mut items {
+            self.attach_scripts(item);
             self.check(item);
         }
-        Ok(items)
+        for file in self.settings_files()? {
+            let name = self.paths.show(&file.path);
+            if !file.readable() && !problems.iter().any(|p| p.starts_with(&name)) {
+                problems.push(format!("{name}: Couldn't read it. Fix the syntax."));
+            }
+        }
+        Ok((items, problems))
+    }
+
+    /// Adds the scripts that a hook runs and that the repo doesn't have. Without them, the hook would
+    /// fail on every other machine.
+    fn attach_scripts(&self, item: &mut Item) {
+        let mut scripts = Vec::new();
+        for edit in &item.edits {
+            let Action::Set(_, value) = &edit.action else {
+                continue;
+            };
+            let text = value.to_string();
+            for part in text.split("${AGENTCFG_HOOKS}/").skip(1) {
+                let end = |c: char| c.is_whitespace() || "\"'\\;|&<>()$`".contains(c);
+                let name = part.split(end).next().unwrap_or_default();
+                let rel = format!("hooks/{name}");
+                let path = self.paths.hooks().join(name);
+                if name.is_empty()
+                    || name.contains("..")
+                    || !self.source.layers_with(&rel).is_empty()
+                {
+                    continue;
+                }
+                match read_file(&path) {
+                    Ok(file) => scripts.push(Edit {
+                        layer: edit.layer.clone(),
+                        rel,
+                        action: Action::Write { file, base: None },
+                    }),
+                    Err(_) if edit.rel == "mcp.json" => {} // A server can also use a data folder.
+                    Err(_) => item.warnings.push(format!(
+                        "It runs {}, which doesn't exist.",
+                        self.paths.show(&path)
+                    )),
+                }
+            }
+        }
+        scripts.retain(|edit| {
+            !item
+                .edits
+                .iter()
+                .any(|other| other.rel == edit.rel && other.layer == edit.layer)
+        });
+        item.edits.extend(scripts);
     }
 
     /// Blocks an item that contains a secret, so that it can't even be chosen.
@@ -102,27 +170,37 @@ impl<'a> Finder<'a> {
                         .err()
                         .map(|_| "It contains what looks like a password or token.".to_string())
                 }
-                Action::Set(key, value) => {
-                    let literal = |v: &Value| {
-                        v.as_str().is_some_and(|v| {
-                            v.len() >= 8 && !v.contains("${") && !v.contains("{env:")
-                        })
-                    };
-                    let named = leaves(&json!({ "value": value }))
-                        .iter()
-                        .any(|(path, value)| {
-                            let name = path.last().filter(|_| path.len() > 1).or(key.last());
-                            name.is_some_and(|name| is_secret_name(name)) && literal(value)
-                        });
-                    (named || secret_problem(&value.to_string(), self.secrets).is_some())
-                        .then(|| format!("{} looks like a password or token.", key.join(".")))
-                }
+                Action::Set(key, value) => self
+                    .secret_in(key, value)
+                    .map(|name| format!("{name} looks like a password or token.")),
                 Action::Remove(_) => None,
             };
             if problem.is_some() {
                 item.problem = problem;
                 return;
             }
+        }
+    }
+
+    /// Returns the name of the first part of a setting that looks like a secret.
+    fn secret_in(&self, key: &[String], value: &Value) -> Option<String> {
+        match value {
+            Value::Object(map) => map.iter().find_map(|(name, value)| {
+                self.secret_in(&[key, std::slice::from_ref(name)].concat(), value)
+            }),
+            Value::Array(items) => items.iter().find_map(|value| self.secret_in(key, value)),
+            Value::String(text) => {
+                let name = key.last().map(String::as_str).unwrap_or_default();
+                let named = is_secret_name(name) && !text.trim().is_empty() && !is_reference(text);
+                let line = Value::from(text.as_str()).to_string();
+                let found = named
+                    || looks_secret(text)
+                    || looks_random(text)
+                    || self.secrets.found_in(text).is_some()
+                    || check_for_secrets("a.json", None, line.as_bytes(), self.secrets).is_err();
+                found.then(|| key.join("."))
+            }
+            _ => None,
         }
     }
 
@@ -167,9 +245,12 @@ impl<'a> Finder<'a> {
         let mut item = Item {
             name: self.paths.show(path),
             note: line_counts(synced, current),
-            accept: vec![(path.to_path_buf(), vec![path.to_path_buf()])],
             ..Item::default()
         };
+        let accept = vec![(
+            path.to_path_buf(),
+            vec![(path.to_path_buf(), current.to_vec())],
+        )];
         let folder = agent.folder();
         match kind {
             Kind::Instructions => {
@@ -179,10 +260,17 @@ impl<'a> Finder<'a> {
                     item.problem = Some("It isn't a text file.".into());
                     return Ok(item);
                 };
+                item.accept = accept;
                 for ((file, old), new) in parts.iter().zip(split_instructions(&texts, current)) {
-                    if new == old.trim() {
+                    if new == old.trim().replace("\r\n", "\n") {
                         continue;
                     }
+                    let windows = old.contains("\r\n");
+                    let new = if windows {
+                        new.replace('\n', "\r\n")
+                    } else {
+                        new
+                    };
                     let start = &old[..old.len() - old.trim_start().len()];
                     let end = &old[old.trim_end().len()..];
                     let end = if end.is_empty() { "\n" } else { end };
@@ -212,11 +300,15 @@ impl<'a> Finder<'a> {
                     ),
                 };
                 let rel = format!("{rel}/{}", path.strip_prefix(&root)?.display());
+                item.accept = accept;
                 item.edits.push(Edit {
                     layer: self.source.layers_with(&rel).pop(),
                     rel,
                     action: Action::Write {
-                        file: read_file(path)?,
+                        file: File {
+                            bytes: current.to_vec(),
+                            ..read_file(path)?
+                        },
                         base: Some(synced.to_vec()),
                     },
                 });
@@ -332,78 +424,111 @@ impl<'a> Finder<'a> {
         old: &Value,
         new: &Value,
     ) -> Result<()> {
-        let (Some(old), Some(new)) = (Server::read(agent, old), Server::read(agent, new)) else {
-            item.problem = Some(format!(
-                "The MCP server {name} needs either a command or a URL."
-            ));
-            return Ok(());
+        let new = match Server::read(agent, new) {
+            Ok(new) => new,
+            Err(e) => {
+                item.problem = Some(format!("MCP server {name}: {e}"));
+                return Ok(());
+            }
         };
+        let old = Server::read(agent, old)?;
         let rel = "mcp.json";
         let top = vec!["mcpServers".to_string(), name.to_string()];
         let at = |field: &str| [top.clone(), vec![field.to_string()]].concat();
-        let owner = self
-            .layer_with(rel, &at("command"))
-            .or_else(|| self.layer_with(rel, &at("url")));
-        let mut protector = Protector {
-            server: name,
-            known: self.secrets,
-            new: Vec::new(),
+        // A layer that defines the whole server replaces the layers below it. Those only matter for
+        // other machines.
+        let has = |layer: &str, key: &[String]| {
+            let value = self.source.layer_value(layer, rel).unwrap_or(Value::Null);
+            key.iter()
+                .try_fold(&value, |value, key| value.get(key))
+                .is_some()
         };
-        let mut set = |layer: Option<String>, rel: &str, key: KeyPath, value: Option<Value>| {
-            let action = match value {
-                Some(value) => Action::Set(key, value),
-                None => Action::Remove(key),
-            };
-            item.edits.push(Edit {
-                layer: layer.or(Some("common".into())),
-                rel: rel.into(),
-                action,
-            });
-        };
+        let mut layers = Vec::new();
+        let mut owner = None;
+        for layer in self.source.layers_with(rel).into_iter().rev() {
+            layers.push(layer.clone());
+            if has(&layer, &at("command")) || has(&layer, &at("url")) {
+                owner = Some(layer);
+                break;
+            }
+        }
         let Some(owner) = owner else {
             // This harness has a server that is not in mcp.json.
             let (rel, parent) = match agent {
-                Harness::Codex => ("codex/config.toml", vec!["mcp_servers"]),
-                _ => ("opencode/opencode.json", vec!["mcp", "servers"]),
+                Harness::Codex => ("codex/config.toml", "mcp_servers"),
+                _ => ("opencode/opencode.json", "mcp.servers"),
             };
-            let mut key: KeyPath = parent.into_iter().map(String::from).collect();
-            key.push(name.to_string());
-            item.problem = Some(format!(
-                "Edit {} in {rel} in the config repo.",
-                key.join(".")
-            ));
+            item.problem = Some(format!("Edit {parent}.{name} in {rel} in the config repo."));
             return Ok(());
         };
+        let servers = self.source.servers()?;
+        let repo = Server::read(Harness::Claude, servers.get(name).unwrap_or(&Value::Null))?;
+        let mut protector = self.protector(name);
+        let mut edits: Vec<Edit> = Vec::new();
+        let mut set =
+            |rel: &str, key: KeyPath, value: Option<Value>, layers: Vec<String>| match value {
+                Some(value) => edits.push(Edit {
+                    layer: layers.first().cloned(),
+                    rel: rel.into(),
+                    action: Action::Set(key, value),
+                }),
+                None => edits.extend(layers.into_iter().map(|layer| Edit {
+                    layer: Some(layer),
+                    rel: rel.into(),
+                    action: Action::Remove(key.clone()),
+                })),
+            };
         if old.command.is_some() != new.command.is_some() {
             let mut server = new.clone();
             protector.server(&mut server);
-            set(Some(owner), rel, top, Some(server.standard()));
+            set(rel, top, Some(server.standard()), vec![owner]);
         } else {
-            let layer = |key: &KeyPath| self.layer_with(rel, key).unwrap_or(owner.clone());
-            if new.command != old.command {
-                let value = new.command.as_deref().map(|v| protector.plain(v).into());
-                set(Some(layer(&at("command"))), rel, at("command"), value);
+            let with = |key: &KeyPath| -> Vec<String> {
+                let found: Vec<String> = layers.iter().filter(|l| has(l, key)).cloned().collect();
+                if found.is_empty() {
+                    vec![owner.clone()]
+                } else {
+                    found
+                }
+            };
+            if let Some(command) = &new.command
+                && new.command != old.command
+            {
+                let value = protector.plain(command);
+                set(rel, at("command"), Some(value.into()), with(&at("command")));
             }
-            if new.url != old.url {
-                let value = new.url.as_deref().map(|v| protector.plain(v).into());
-                set(Some(layer(&at("url"))), rel, at("url"), value);
+            if let Some(url) = &new.url
+                && new.url != old.url
+            {
+                let value = protector.url(repo.url.as_deref(), url);
+                if repo.url.as_ref() != Some(&value) {
+                    set(rel, at("url"), Some(value.into()), with(&at("url")));
+                }
             }
             if new.args != old.args {
-                let args: Vec<String> = new.args.iter().map(|arg| protector.plain(arg)).collect();
-                let value = (!args.is_empty()).then(|| json!(args));
-                set(Some(layer(&at("args"))), rel, at("args"), value);
+                let args = protector.args(&old.args, &repo.args, &new.args);
+                if args != repo.args {
+                    let value = (!args.is_empty()).then(|| json!(args));
+                    set(rel, at("args"), value, with(&at("args")));
+                }
             }
-            for (field, old, new) in [
-                ("env", &old.env, &new.env),
-                ("headers", &old.headers, &new.headers),
+            for (field, old, new, repo) in [
+                ("env", &old.env, &new.env, &repo.env),
+                ("headers", &old.headers, &new.headers, &repo.headers),
             ] {
                 for key in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
-                    if old.get(key) != new.get(key) {
-                        let path = [at(field), vec![key.clone()]].concat();
-                        let value = new.get(key);
-                        let value =
-                            value.map(|v| protector.named(key, v, field == "headers").into());
-                        set(Some(layer(&path)), rel, path, value);
+                    if old.get(key) == new.get(key) {
+                        continue;
+                    }
+                    let path = [at(field), vec![key.clone()]].concat();
+                    let repo = repo.get(key).map(String::as_str);
+                    let value = new.get(key).map(|value| match field {
+                        "env" => protector.env(key, repo, value),
+                        _ => protector.header(key, repo, value),
+                    });
+                    if value.is_none() || value.as_deref() != repo {
+                        let layers = with(&path);
+                        set(rel, path, value.map(Value::from), layers);
                     }
                 }
             }
@@ -414,11 +539,42 @@ impl<'a> Finder<'a> {
                 && let Some((rel, parent)) = extra_place(agent)
             {
                 let key = [parent, vec![name.to_string()], key.clone()].concat();
-                set(self.layer_with(rel, &key), rel, key, changed.cloned());
+                let layer = self
+                    .layer_with(rel, &key)
+                    .unwrap_or_else(|| "common".into());
+                set(rel, key, changed.cloned(), vec![layer]);
             }
         }
+        let secrets = self.paths.show(&self.paths.secrets());
+        for name in &protector.rotated {
+            item.warnings.push(format!(
+                "The new value of {name} isn't uploaded. Set it in {secrets}, or this machine goes back to the old one."
+            ));
+        }
+        if edits.is_empty() && item.edits.is_empty() && !protector.rotated.is_empty() {
+            let names = protector.rotated.join(", ");
+            item.problem = Some(format!(
+                "Only a secret changed. Set {names} in {secrets} and sync."
+            ));
+        }
+        if protector.problem.is_some() {
+            item.problem = protector.problem;
+        }
+        item.edits.extend(edits);
         self.keep_secrets(item, protector.new);
         Ok(())
+    }
+
+    fn protector<'b>(&'b self, server: &'b str) -> Protector<'b> {
+        Protector {
+            server,
+            known: self.secrets,
+            names: &self.names,
+            hooks: self.paths.hooks().to_string_lossy().into_owned(),
+            new: Vec::new(),
+            problem: None,
+            rotated: Vec::new(),
+        }
     }
 
     /// Notes which values have to be saved on this machine for the references in an item.
@@ -443,13 +599,15 @@ impl<'a> Finder<'a> {
                 }
                 // Claude Code and OpenCode can read variables of the shell. agentcfg can't, because
                 // it runs in the background.
-                match std::env::var(&name) {
-                    Ok(value) if !value.is_empty() && !value.contains('\n') => {
-                        item.secrets.push((name, value));
-                    }
-                    _ => {
-                        item.missing.insert(name);
-                    }
+                let value = std::env::var(&name).ok();
+                let value =
+                    value.filter(|v| is_secret_name(&name) && !v.is_empty() && !v.contains('\n'));
+                match value {
+                    Some(value) => item.secrets.push((name, value)),
+                    None => item.warnings.push(format!(
+                        "Set {name} in {}, or this MCP server is skipped.",
+                        self.paths.show(&self.paths.secrets())
+                    )),
                 }
             }
         }
@@ -499,9 +657,10 @@ impl<'a> Finder<'a> {
                 {
                     continue;
                 }
-                let (files, problem) = match local_tree(&path) {
-                    Ok(files) => (files, None),
-                    Err(e) => (Tree::new(), Some(format!("{e:#}"))),
+                let synced = |name: &Path| self.plan.files.contains_key(&path.join(name));
+                let (files, skipped, problem) = match local_tree(&path, synced) {
+                    Ok((files, skipped)) => (files, skipped, None),
+                    Err(e) => (Tree::new(), Vec::new(), Some(format!("{e:#}"))),
                 };
                 match out.iter_mut().find(|s| s.name == name && s.files == files) {
                     Some(same) => {
@@ -513,6 +672,7 @@ impl<'a> Finder<'a> {
                         folders: vec![path],
                         agents: agents.clone(),
                         files,
+                        skipped,
                         problem,
                     }),
                 }
@@ -554,6 +714,7 @@ impl<'a> Finder<'a> {
                 }
                 _ => count(changed.len() as i64, "file"),
             };
+            let note = note + &skill.skipped_note();
             items.push(Item {
                 name: self.paths.show(folder),
                 note,
@@ -594,7 +755,8 @@ impl<'a> Finder<'a> {
                 Item {
                     kind: "Skill",
                     name: skill.name.clone(),
-                    note: paint(DIM, count(skill.files.len() as i64, "file")),
+                    note: paint(DIM, count(skill.files.len() as i64, "file"))
+                        + &skill.skipped_note(),
                     edits: edits.collect(),
                     accept: skill.accept(),
                     agents: skill.agents,
@@ -687,8 +849,27 @@ impl<'a> Finder<'a> {
             let hint = user.then(|| {
                 format!("Claude Code now has {name} twice. Run `claude mcp remove --scope user {name}` to remove the old one.")
             });
-            let Some(server) = Server::read(agent, &value) else {
-                continue;
+            let valid = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+            let server = match Server::read(agent, &value) {
+                Ok(_) if !name.chars().all(valid) => {
+                    Err("Rename it. Use only letters, digits, - and _.".to_string())
+                }
+                Ok(server) => Ok(server),
+                Err(e) => Err(e.to_string()),
+            };
+            let server = match server {
+                Ok(server) => server,
+                Err(problem) => {
+                    let item = Item {
+                        kind: "MCP server",
+                        name,
+                        agents: vec![agent],
+                        problem: Some(problem),
+                        ..Item::default()
+                    };
+                    items.push((Server::default(), item));
+                    continue;
+                }
             };
             let earlier = items.iter_mut().find(|(s, item)| {
                 item.name == name && {
@@ -706,12 +887,9 @@ impl<'a> Finder<'a> {
                 continue;
             }
             let mut protected = server.clone();
-            let mut protector = Protector {
-                server: &name,
-                known: self.secrets,
-                new: Vec::new(),
-            };
+            let mut protector = self.protector(&name);
             protector.server(&mut protected);
+            let (new, problem) = (protector.new, protector.problem);
             let mut item = Item {
                 kind: "MCP server",
                 note: clean(&self.secrets.redact(&protected.describe())),
@@ -726,12 +904,9 @@ impl<'a> Finder<'a> {
                     ),
                 }],
                 hint,
+                problem,
                 ..Item::default()
             };
-            let new = protector.new;
-            if new.iter().any(|(_, value)| value.contains('\n')) {
-                item.problem = Some("It has a secret with more than one line.".into());
-            }
             self.keep_secrets(&mut item, new);
             self.add_extra(&mut item, agent, &name, &server);
             items.push((server, item));
@@ -752,7 +927,7 @@ impl<'a> Finder<'a> {
                     ),
                 }),
                 None => {
-                    let option = format!("{} = {value}", key.join("."));
+                    let option = key.join(".");
                     item.problem = Some(format!("mcp.json doesn't support `{option}`."));
                 }
             }
@@ -874,9 +1049,7 @@ impl<'a> Finder<'a> {
             for (name, values) in groups {
                 let shown = match &values[..] {
                     [(key, value)] => {
-                        let secret = key.last().is_some_and(|name| is_secret_name(name))
-                            || secret_problem(&value.to_string(), self.secrets).is_some();
-                        let value = if secret {
+                        let value = if self.secret_in(key, value).is_some() {
                             "***".to_string()
                         } else {
                             value.to_string()
@@ -919,7 +1092,11 @@ impl<'a> Finder<'a> {
                     ..Item::default()
                 };
                 // Two homes of one harness often have the same setting.
-                let same = |other: &Item| other.name == item.name && other.agents == item.agents;
+                let same = |other: &Item| {
+                    other.name == item.name
+                        && other.agents == item.agents
+                        && other.edits == item.edits
+                };
                 if !items.iter().any(same) {
                     items.push(item);
                 }
@@ -981,6 +1158,7 @@ impl<'a> Finder<'a> {
                 kind: "Text",
                 name: self.paths.show(&path),
                 note: line_counts(b"", text.as_bytes()),
+                accept: vec![(path.clone(), vec![(path, text.clone().into_bytes())])],
                 agents: vec![agent],
                 edits: vec![Edit {
                     layer: None,
@@ -993,7 +1171,6 @@ impl<'a> Finder<'a> {
                         base: None,
                     },
                 }],
-                accept: vec![(path.clone(), vec![path])],
                 ..Item::default()
             });
         }
@@ -1010,18 +1187,18 @@ impl<'a> Finder<'a> {
                     .unwrap_or_default()
                     .to_string_lossy()
                     .into_owned();
+                let Ok(file) = read_file(&path) else {
+                    continue; // A broken link has nothing to upload.
+                };
                 items.push(Item {
                     kind: "Plugin",
+                    accept: vec![(path.clone(), vec![(path, file.bytes.clone())])],
                     agents: vec![Harness::Opencode],
                     edits: vec![Edit {
                         layer: None,
                         rel: format!("opencode/plugins/{name}"),
-                        action: Action::Write {
-                            file: read_file(&path)?,
-                            base: None,
-                        },
+                        action: Action::Write { file, base: None },
                     }],
-                    accept: vec![(path.clone(), vec![path])],
                     name,
                     ..Item::default()
                 });
@@ -1048,16 +1225,31 @@ struct LocalSkill {
     folders: Vec<PathBuf>,
     agents: Vec<Harness>,
     files: Tree,
+    /// Generated and private files that are left out.
+    skipped: Vec<String>,
     problem: Option<String>,
 }
 
 impl LocalSkill {
-    fn accept(&self) -> Vec<(PathBuf, Vec<PathBuf>)> {
-        let files = |folder: &PathBuf| self.files.keys().map(|name| folder.join(name)).collect();
+    fn accept(&self) -> Vec<Accept> {
+        let files = |folder: &PathBuf| {
+            let files = self.files.iter();
+            files
+                .map(|(name, file)| (folder.join(name), file.bytes.clone()))
+                .collect()
+        };
         self.folders
             .iter()
             .map(|folder| (folder.clone(), files(folder)))
             .collect()
+    }
+
+    fn skipped_note(&self) -> String {
+        if self.skipped.is_empty() {
+            return String::new();
+        }
+        let names = clean(&self.skipped.join(", "));
+        paint(DIM, format!("  without {names}"))
     }
 }
 
@@ -1069,10 +1261,19 @@ fn read_file(path: &Path) -> Result<File> {
     })
 }
 
-/// Reads a skill, without files that a program generated.
-fn local_tree(root: &Path) -> Result<Tree> {
-    const SKIP: &[&str] = &["node_modules", "venv", "__pycache__", "target", "dist"];
+/// Reads a skill, and lists what it leaves out: files that a program generated, and files that hold
+/// secrets. Files that the repo already has are never left out.
+fn local_tree(root: &Path, synced: impl Fn(&Path) -> bool) -> Result<(Tree, Vec<String>)> {
+    const SKIP: &[&str] = &[
+        "node_modules",
+        "venv",
+        ".venv",
+        "__pycache__",
+        ".git",
+        ".DS_Store",
+    ];
     let mut out = Tree::new();
+    let mut skipped = Vec::new();
     let mut size = 0;
     let mut folders = vec![root.to_path_buf()];
     while let Some(folder) = folders.pop() {
@@ -1081,15 +1282,23 @@ fn local_tree(root: &Path) -> Result<Tree> {
         }
         for entry in std::fs::read_dir(&folder)? {
             let path = entry?.path();
+            let rel = path.strip_prefix(root)?.to_path_buf();
             let name = path
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            if name.starts_with('.') || name.ends_with(".pyc") || SKIP.contains(&&*name) {
+            let skip = SKIP.contains(&&*name)
+                || name.ends_with(".pyc")
+                || name == ".env"
+                || name.starts_with(".env.")
+                || name.contains(".agentcfg-");
+            if skip && !synced(&rel) {
+                skipped.push(rel.to_string_lossy().into_owned());
                 continue;
             }
             let Ok(meta) = std::fs::metadata(&path) else {
+                skipped.push(rel.to_string_lossy().into_owned());
                 continue;
             };
             if meta.is_dir() {
@@ -1099,11 +1308,12 @@ fn local_tree(root: &Path) -> Result<Tree> {
                 if size > 5_000_000 {
                     bail!("It is larger than 5 MB.");
                 }
-                out.insert(path.strip_prefix(root)?.to_path_buf(), read_file(&path)?);
+                out.insert(rel, read_file(&path)?);
             }
         }
     }
-    Ok(out)
+    skipped.sort();
+    Ok((out, skipped))
 }
 
 /// Finds out which source file each line of an edited instructions file belongs to. New lines belong
@@ -1121,11 +1331,12 @@ fn split_instructions(parts: &[&str], edited: &str) -> Vec<String> {
         synced.push('\n');
         owner.extend(part.lines().map(|_| Some(index)));
     }
-    let edited = if edited.ends_with('\n') {
-        edited.to_string()
-    } else {
-        format!("{edited}\n")
-    };
+    // Some editors save other line endings, which would make every line look new.
+    let synced = synced.replace("\r\n", "\n");
+    let mut edited = edited.replace("\r\n", "\n");
+    if !edited.ends_with('\n') {
+        edited.push('\n');
+    }
     let mut out = vec![String::new(); parts.len()];
     let mut current = 0;
     // New text that replaces several parts belongs to the first of them.
@@ -1142,6 +1353,7 @@ fn split_instructions(parts: &[&str], edited: &str) -> Vec<String> {
                     replacing = true;
                 }
             }
+            similar::ChangeTag::Insert if change.value().starts_with("<!-- agentcfg ") => {}
             similar::ChangeTag::Insert => out[current] += change.value(),
             similar::ChangeTag::Equal => {
                 replacing = false;

@@ -6,6 +6,7 @@
 //! that was pushed since.
 
 mod find;
+mod secret;
 mod server;
 
 use crate::apply::{self, State};
@@ -17,11 +18,11 @@ use crate::preview::{BOLD, DIM, GREEN, RED, YELLOW, clean, line_counts, paint, t
 use crate::secrets::Secrets;
 use crate::source::File;
 use crate::{count, print_changes, print_warnings};
-use anstream::{print, println};
+use anstream::{eprintln, print, println};
 use anyhow::{Context, Result, bail};
 use find::Finder;
+use secret::check_for_secrets;
 use serde_json::Value;
-use server::check_for_secrets;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -37,15 +38,19 @@ struct Item {
     edits: Vec<Edit>,
     /// Values that stay on this machine and are replaced by `${NAME}` in the repo.
     secrets: Vec<(String, String)>,
-    /// Names that the repo will refer to and that have no value here.
-    missing: BTreeSet<String>,
-    /// The files on this machine that match the repo after the upload, by folder.
-    accept: Vec<(PathBuf, Vec<PathBuf>)>,
+    /// What the person should know before confirming.
+    warnings: Vec<String>,
+    accept: Vec<Accept>,
     hint: Option<String>,
     /// Why this can't be uploaded.
     problem: Option<String>,
 }
 
+/// A file or folder that matches the repo after the upload, with the content that was read. The
+/// person may edit it again while the upload waits for an answer.
+type Accept = (PathBuf, Vec<(PathBuf, Vec<u8>)>);
+
+#[derive(PartialEq)]
 struct Edit {
     /// The folder in the repo. None for a new item, because the person chooses it.
     layer: Option<String>,
@@ -53,6 +58,7 @@ struct Edit {
     action: Action,
 }
 
+#[derive(PartialEq)]
 enum Action {
     Write {
         file: File,
@@ -73,12 +79,17 @@ pub fn run(paths: &Paths) -> Result<bool> {
     let mut secrets = Secrets::load(&paths.secrets())?;
     let repo = Repo::open(&config, paths)?;
     repo.checkout(&good)?;
-    let items = Finder::new(paths, &config, &secrets)?.find(&state)?;
+    let (items, problems) = Finder::new(paths, &config, &secrets)?.find(&state)?;
+    for problem in &problems {
+        eprintln!("{} {}", paint(RED, "Error:"), clean(problem));
+    }
     let (items, blocked): (Vec<Item>, Vec<Item>) =
         items.into_iter().partition(|item| item.problem.is_none());
     if items.is_empty() && blocked.is_empty() {
-        println!("Nothing to upload. This machine matches the config repo.");
-        return Ok(true);
+        if problems.is_empty() {
+            println!("Nothing to upload. This machine matches the config repo.");
+        }
+        return Ok(problems.is_empty());
     }
 
     println!("{}", paint(BOLD, "Changes on this machine"));
@@ -112,9 +123,17 @@ pub fn run(paths: &Paths) -> Result<bool> {
 
     let mut new_secrets: Vec<(String, String)> = Vec::new();
     for (name, value) in picked.iter().flat_map(|item| &item.secrets) {
-        if !new_secrets.iter().any(|(known, _)| known == name) {
-            secrets.insert(name.clone(), value.clone());
-            new_secrets.push((name.clone(), value.clone()));
+        match new_secrets.iter().find(|(known, _)| known == name) {
+            Some((_, known)) if known != value => {
+                bail!(
+                    "Couldn't upload two values for {name}. Upload one of the MCP servers at a time."
+                );
+            }
+            Some(_) => {}
+            None => {
+                secrets.insert(name.clone(), value.clone());
+                new_secrets.push((name.clone(), value.clone()));
+            }
         }
     }
     let sent = send(
@@ -187,7 +206,7 @@ fn send(
     let mut shown = Vec::new();
     for file in repo.changed_files()? {
         let old = repo.committed(&file)?;
-        let new = std::fs::read(paths.repo().join(&file))?;
+        let new = std::fs::read(paths.repo().join(&file)).unwrap_or_default();
         check_for_secrets(&file, old.as_deref(), &new, secrets)?;
         shown.push((file, old, new));
     }
@@ -216,13 +235,9 @@ fn send(
             names(new_secrets)
         );
     }
-    let missing: BTreeSet<&String> = items.iter().flat_map(|item| &item.missing).collect();
-    for name in missing {
-        println!(
-            "\n{} Set {name} in {}, or this MCP server is skipped.",
-            paint(YELLOW, "Warning:"),
-            paths.show(&paths.secrets())
-        );
+    let warnings: BTreeSet<&String> = items.iter().flat_map(|item| &item.warnings).collect();
+    for warning in warnings {
+        println!("\n{} {}", paint(YELLOW, "Warning:"), clean(warning));
     }
     let branch = repo.branch()?;
     let question = format!(
@@ -250,6 +265,11 @@ fn send(
     }
 
     let commit = repo.commit(&message(items))?;
+    // The secrets are saved before the push. If something stops the upload in between, a name without a
+    // server is harmless, but a server without its secret would stop working here.
+    if !new_secrets.is_empty() {
+        Secrets::append(&paths.secrets(), new_secrets).context("Couldn't save the secrets")?;
+    }
     // Others may push at the same time, so this tries again with their newest commit.
     for _ in 0..3 {
         let newest = repo.fetch()?;
@@ -263,10 +283,6 @@ fn send(
         };
         repo.check_signature(&combined)?;
         if repo.push(&combined, &branch)? {
-            if !new_secrets.is_empty() {
-                Secrets::append(&paths.secrets(), new_secrets)
-                    .context("Uploaded, but couldn't save the secrets")?;
-            }
             return Ok(Some(combined));
         }
     }
@@ -474,6 +490,8 @@ fn write_edits(paths: &Paths, repo: &Repo, items: &[&Item], layer: &str) -> Resu
         for edit in &item.edits {
             let rel = format!("{}/{}", edit.layer.as_deref().unwrap_or(layer), edit.rel);
             let target = paths.repo().join(&rel);
+            // A link inside the repo stays a link. `Source` checks that it doesn't lead out of it.
+            let target = target.canonicalize().unwrap_or(target);
             let conflict = |other: &str| {
                 format!(
                     "Couldn't combine {} with {}. Upload one of them at a time.",

@@ -82,6 +82,12 @@ fn check_sync(paths: &Paths, config: &Config, report: &mut Report) {
     if state.commit.is_none() {
         return report.fail("Nothing synced yet. Run `agentcfg sync`.");
     }
+    // Another command may have been stopped halfway.
+    if let Some(commit) = &state.commit
+        && let Err(e) = Repo::open(config, paths).and_then(|repo| repo.checkout(commit))
+    {
+        return report.fail(format!("{e:#}"));
+    }
     let plan = Secrets::load(&paths.secrets()).and_then(|s| Plan::build(paths, config, &s));
     match plan {
         Err(e) => report.fail(format!("{e:#}")),
