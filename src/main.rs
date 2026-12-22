@@ -9,6 +9,7 @@ mod secrets;
 mod service;
 mod source;
 mod update;
+mod upload;
 
 use anstream::{eprintln, print, println};
 use anyhow::{Context, Result, bail};
@@ -44,6 +45,8 @@ enum Command {
     Doctor,
     /// Turn on background sync, or update it after you change `interval`
     InstallService,
+    /// Send changes on this machine to the config repo
+    Upload,
     /// Update agentcfg to the newest release
     Update {
         /// Only show whether a newer version is available
@@ -94,6 +97,7 @@ fn main() -> ExitCode {
             );
             Ok(true)
         }
+        Command::Upload => upload::run(&paths),
         Command::Update { check } => update::run(check),
     });
     match result {

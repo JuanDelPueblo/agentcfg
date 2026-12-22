@@ -167,7 +167,6 @@ pub enum KeptEdit {
     File {
         synced: Vec<u8>,
         current: Vec<u8>,
-        private: bool,
     },
     /// The keys of a shared file. `old` is the synced value and `new` is the value on this machine.
     Keys(Vec<KeyChange>),
@@ -279,7 +278,6 @@ pub fn compare(plan: &Plan, state: &State) -> Outcome {
                             edit: KeptEdit::File {
                                 synced: file.bytes.clone(),
                                 current: bytes.clone(),
-                                private: file.mode == 0o600,
                             },
                         });
                     }
@@ -422,10 +420,9 @@ fn compare_shared(
     }
     for table in tables.difference(had_tables) {
         let Some(old) = doc.get(table) else { continue };
-        let on_disk = crate::doc::leaves(&nest(table, old.clone()));
-        let same = on_disk
-            .iter()
-            .eq(values.iter().filter(|(k, _)| k.starts_with(table)));
+        // The harness may have added keys of its own, such as the tools that were approved.
+        let mut wanted = values.iter().filter(|(key, _)| key.starts_with(table));
+        let same = wanted.all(|(key, value)| doc.get(key).as_ref() == Some(value));
         if !same {
             replaced = true;
             doc.remove(table);

@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Secrets {
     values: BTreeMap<String, String>,
 }
@@ -93,6 +93,54 @@ impl Secrets {
         Ok(out)
     }
 
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.values.get(name).map(String::as_str)
+    }
+
+    pub fn insert(&mut self, name: String, value: String) {
+        self.values.insert(name, value);
+    }
+
+    /// Returns the name of a secret whose value appears in the text. Short values are ignored,
+    /// because they also appear in ordinary text.
+    pub fn found_in(&self, text: &str) -> Option<&str> {
+        let mut long = self.values.iter().filter(|(_, value)| value.len() >= 8);
+        long.find(|(_, value)| text.contains(value.as_str()))
+            .map(|(name, _)| name.as_str())
+    }
+
+    /// Replaces the values of known secrets with `${NAME}`.
+    pub fn to_references(&self, text: &str) -> String {
+        let mut long: Vec<_> = self
+            .values
+            .iter()
+            .filter(|(_, value)| value.len() >= 8)
+            .collect();
+        long.sort_by_key(|(_, value)| std::cmp::Reverse(value.len()));
+        long.iter().fold(text.to_string(), |text, (name, value)| {
+            text.replace(value.as_str(), &format!("${{{name}}}"))
+        })
+    }
+
+    /// Adds secrets to the end of the file, and leaves the rest of it alone.
+    pub fn append(file: &Path, new: &[(String, String)]) -> Result<()> {
+        let mut text = match std::fs::read_to_string(file) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e).with_context(|| file.display().to_string()),
+        };
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        for (name, value) in new {
+            // Quotes keep spaces at the ends. Reading the file removes exactly one pair.
+            let plain = value.trim() == value && !value.starts_with(['"', '\'']);
+            let quote = if plain { "" } else { "\"" };
+            text += &format!("{name}={quote}{value}{quote}\n");
+        }
+        crate::apply::write_atomic(file, text.as_bytes(), 0o600)
+    }
+
     /// Replaces secret values with `***` in text that is meant for a terminal.
     pub fn redact(&self, text: &str) -> String {
         let mut values: Vec<String> = Vec::new();
@@ -109,7 +157,7 @@ impl Secrets {
     }
 }
 
-fn is_name(name: &str) -> bool {
+pub fn is_name(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with(|c: char| c.is_ascii_digit())
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -130,6 +178,28 @@ mod tests {
         assert_eq!(ok("${NOPE:-dflt} $A"), "dflt $A");
         assert_eq!(ok("${EMPTY}${NOPE}"), "");
         assert_eq!(missing.into_iter().collect::<Vec<_>>(), ["EMPTY", "NOPE"]);
+    }
+
+    #[test]
+    fn appended_secrets_can_be_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("secrets.env");
+        std::fs::write(&file, "# mine\nOLD=1").unwrap();
+        let new: Vec<(String, String)> = ["plain", " spaced ", "\"quoted\"", "a=b#c", "x\"", "'"]
+            .iter()
+            .enumerate()
+            .map(|(i, value)| (format!("N{i}"), value.to_string()))
+            .collect();
+        Secrets::append(&file, &new).unwrap();
+        assert!(
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .starts_with("# mine\nOLD=1\nN0=plain\n")
+        );
+        let read = Secrets::load(&file).unwrap();
+        for (name, value) in &new {
+            assert_eq!(read.get(name), Some(value.as_str()));
+        }
     }
 
     #[test]

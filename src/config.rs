@@ -14,6 +14,16 @@ pub enum Harness {
 }
 
 impl Harness {
+    /// The folder for this harness in the config repo.
+    pub fn folder(self) -> &'static str {
+        match self {
+            Harness::Claude => "claude",
+            Harness::Codex => "codex",
+            Harness::Antigravity => "antigravity",
+            Harness::Opencode => "opencode",
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Harness::Claude => "Claude Code",

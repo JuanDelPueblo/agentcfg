@@ -151,6 +151,52 @@ impl Machine {
     fn secret(&self) {
         self.write(".config/agentcfg/secrets.env", "DOCS_TOKEN=s3cr3t-value\n");
     }
+    /// Runs agentcfg in a terminal and types the given answers.
+    fn in_terminal(&self, args: &str, answers: &str) -> String {
+        let command = format!("{} {args}", env!("CARGO_BIN_EXE_agentcfg"));
+        let mut child = Command::new("script")
+            .args(["-qec", &command, "/dev/null"])
+            .env("HOME", self.home())
+            .env("TERM", "xterm")
+            .env_remove("NO_COLOR")
+            .envs(HOME_VARIABLES.map(|name| (name, "")))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(answers.as_bytes())
+            .unwrap();
+        all(&child.wait_with_output().unwrap()).replace('\r', "")
+    }
+    /// Runs `upload` and returns its output without colors.
+    fn upload(&self, answers: &str) -> String {
+        without_color(&self.in_terminal("upload", answers))
+    }
+    /// Lets this machine push to the remote.
+    fn allow_upload(&self) {
+        self.git(&["config", "receive.denyCurrentBranch", "updateInstead"]);
+        self.write(
+            ".gitconfig",
+            "[user]\n\tname = Me\n\temail = me@example.com\n",
+        );
+    }
+    fn repo(&self, rel: &str) -> String {
+        fs::read_to_string(self.remote().join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
+    }
+    fn repo_json(&self, rel: &str) -> Value {
+        serde_json::from_str(&self.repo(rel)).unwrap()
+    }
+    fn log(&self) -> String {
+        let log = Command::new("git")
+            .args(["log", "--format=%an %s%n%b"])
+            .current_dir(self.remote())
+            .output();
+        all(&log.unwrap())
+    }
     fn backups(&self) -> Vec<PathBuf> {
         fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
             for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -267,28 +313,10 @@ fn writes_every_harness() {
 
 /// Runs `init` in a terminal and types the given answers.
 fn init_in_terminal(m: &Machine, answers: &str) -> String {
-    let command = format!(
-        "{} init {} --no-service",
-        env!("CARGO_BIN_EXE_agentcfg"),
-        m.remote().display()
-    );
-    let mut child = Command::new("script")
-        .args(["-qec", &command, "/dev/null"])
-        .env("HOME", m.home())
-        .env("TERM", "xterm")
-        .env_remove("NO_COLOR")
-        .envs(HOME_VARIABLES.map(|name| (name, "")))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(answers.as_bytes())
-        .unwrap();
-    all(&child.wait_with_output().unwrap()).replace('\r', "")
+    m.in_terminal(
+        &format!("init {} --no-service", m.remote().display()),
+        answers,
+    )
 }
 
 fn without_color(text: &str) -> String {
@@ -694,6 +722,402 @@ fn offline_and_wrong_repo_remove_nothing() {
     m.git(&["commit", "-q", "-m", "oops"]);
     assert!(m.fails(&["sync"]).contains("no `common/` folder"));
     assert!(m.path(".claude/skills/a/SKILL.md").exists());
+}
+
+#[track_caller]
+fn has(text: &str, parts: &[&str]) {
+    for part in parts {
+        assert!(text.contains(part), "missing {part:?} in:\n{text}");
+    }
+}
+
+#[test]
+fn upload_sends_edits_back_to_where_they_came_from() {
+    let m = Machine::new();
+    m.secret();
+    m.allow_upload();
+    m.init(&["--profile", "server"]);
+    let edited = m
+        .read(".codex/AGENTS.md")
+        .replace("be brief", "be brief\nbe nice")
+        + "more codex\n";
+    m.write(".codex/AGENTS.md", &edited);
+    m.write(
+        ".claude/settings.json",
+        r#"{"model": "haiku", "env": {"A": "1"}}"#,
+    );
+    m.write(
+        ".gemini/config/skills/a/SKILL.md",
+        &(SKILL.to_string() + "extra\n"),
+    );
+    m.write(".gemini/config/skills/a/new.md", "new\n");
+    m.write(".gemini/config/skills/a/.env", "PASSWORD=x\n");
+    let hook = m.path(".local/share/agentcfg/hooks/run.sh");
+    fs::write(&hook, "#!/bin/sh\necho hi\n").unwrap();
+
+    let out = m.upload("a\ny\n");
+    has(
+        &out,
+        &[
+            "Edited\n",
+            "~/.claude/settings.json",
+            "model \"opus\" to \"haiku\"",
+            "~/.codex/AGENTS.md",
+            "~/.gemini/config/skills/a",
+            "2 files",
+            "~ common/AGENTS.md",
+            "~ common/codex/extra.md",
+            "+ common/skills/a/new.md",
+            "Uploaded 4 changes in commit",
+        ],
+    );
+    assert!(!out.contains("Only on this machine"), "{out}");
+    assert_eq!(m.repo("common/AGENTS.md"), "be brief\nbe nice\n");
+    assert_eq!(m.repo("common/codex/extra.md"), "codex only\nmore codex\n");
+    assert_eq!(m.repo("server/AGENTS.md"), "no gui\n");
+    assert_eq!(
+        m.repo_json("common/claude/settings.json"),
+        json!({"model": "haiku", "env": {"A": "1"}})
+    );
+    assert_eq!(
+        m.repo("common/skills/a/SKILL.md"),
+        SKILL.to_string() + "extra\n"
+    );
+    assert!(!m.remote().join("common/skills/a/.env").exists());
+    assert_eq!(m.repo("common/hooks/run.sh"), "#!/bin/sh\necho hi\n");
+    has(
+        &m.log(),
+        &["Me Upload 4 changes from ", "- ~/.claude/settings.json"],
+    );
+
+    // The other agents on this machine have the changes too, and nothing counts as an edit.
+    assert!(m.read(".claude/CLAUDE.md").contains("be nice"));
+    assert!(m.read(".claude/skills/a/SKILL.md").contains("extra"));
+    assert!(m.path(".gemini/config/skills/a/.env").exists());
+    let out = m.ok(&["sync"]);
+    assert!(out.contains("Up to date") && !out.contains("Kept"), "{out}");
+    assert!(m.backups().is_empty(), "{:?}", m.backups());
+    assert!(m.upload("").contains("Nothing to upload"));
+}
+
+#[test]
+fn upload_adds_new_items_and_keeps_secrets_here() {
+    let m = Machine::new();
+    m.secret();
+    m.allow_upload();
+    m.init(&["--profile", "desktop"]);
+    m.write(
+        ".claude/skills/notes/SKILL.md",
+        "---\nname: notes\ndescription: d\n---\n",
+    );
+    m.write(
+        ".agents/skills/notes/SKILL.md",
+        "---\nname: notes\ndescription: d\n---\n",
+    );
+    m.write(".claude.json", r#"{"projects": {}, "mcpServers": {
+        "linear": {"type": "http", "url": "https://linear.example/mcp", "headers": {"Authorization": "Bearer lin-t0ken"}},
+        "docs": {"command": "other"}
+    }}"#);
+    m.write(
+        ".codex/config.toml",
+        &(m.read(".codex/config.toml")
+            + "
+[mcp_servers.search]
+command = \"search\"
+args = [\"--fast\"]
+startup_timeout_sec = 30
+[mcp_servers.search.env]
+SEARCH_API_KEY = \"abc 123\"
+[mcp_servers.search.tools.find]
+approval_mode = \"approve\"
+[projects.\"/x\"]
+trust_level = \"trusted\"
+[tui]
+theme = \"dark\"
+"),
+    );
+    m.write(
+        ".claude/settings.json",
+        r#"{"model": "opus", "env": {"A": "1", "MY_TOKEN": "abcdefgh1"}, "theme": "dark"}"#,
+    );
+
+    let out = m.upload("a\nc\ny\n");
+    has(
+        &out,
+        &[
+            "Only on this machine\n",
+            "Skill       notes",
+            "Claude Code, Codex, OpenCode\n",
+            "MCP server  linear",
+            "MCP server  search",
+            "Setting     theme = \"dark\"",
+            "Setting     tui.theme = \"dark\"",
+            "Can't be uploaded\n",
+            "env.MY_TOKEN looks like a password or token.",
+            "Upload new items to [c]ommon or [d]esktop?",
+            "These values stay on this machine, in ~/.config/agentcfg/secrets.env: LINEAR_TOKEN, SEARCH_API_KEY",
+            "On your other machines, set these in ~/.config/agentcfg/secrets.env: LINEAR_TOKEN",
+            "claude mcp remove --scope user linear",
+        ],
+    );
+    for secret in ["lin-t0ken", "abc 123", "abcdefgh1", "projects", "approve"] {
+        assert!(!out.contains(secret), "{secret} in {out}");
+    }
+    let servers = &m.repo_json("common/mcp.json")["mcpServers"];
+    assert_eq!(
+        servers["linear"],
+        json!({"url": "https://linear.example/mcp", "headers": {"Authorization": "Bearer ${LINEAR_TOKEN}"}})
+    );
+    assert_eq!(
+        servers["search"],
+        json!({"command": "search", "args": ["--fast"], "env": {"SEARCH_API_KEY": "${SEARCH_API_KEY}"}})
+    );
+    assert!(
+        servers["docs"]["url"].is_string(),
+        "a server from the repo stays: {servers}"
+    );
+    let codex = m.repo("common/codex/config.toml");
+    has(&codex, &["startup_timeout_sec = 30", "theme = \"dark\""]);
+    assert!(
+        !codex.contains("projects") && !codex.contains("approve"),
+        "{codex}"
+    );
+    has(
+        &m.read(".config/agentcfg/secrets.env"),
+        &[
+            "DOCS_TOKEN=s3cr3t-value\n",
+            "LINEAR_TOKEN=lin-t0ken\n",
+            "SEARCH_API_KEY=abc 123\n",
+        ],
+    );
+    assert_eq!(m.mode(".config/agentcfg/secrets.env"), 0o600);
+
+    // Every agent now has the server, with the real value, and Codex keeps what it added.
+    let opencode = m.json(".config/opencode/opencode.json");
+    assert_eq!(
+        opencode["mcp"]["servers"]["search"]["environment"]["SEARCH_API_KEY"],
+        "abc 123"
+    );
+    has(
+        &m.read(".codex/config.toml"),
+        &[
+            "Bearer lin-t0ken",
+            "approval_mode = \"approve\"",
+            "trust_level",
+        ],
+    );
+    assert!(m.path(".gemini/config/skills/notes/SKILL.md").exists());
+    let out = m.ok(&["sync"]);
+    assert!(out.contains("Up to date") && !out.contains("Kept"), "{out}");
+    let grep = Command::new("git")
+        .args(["grep", "-lE", "lin-t0ken|abc 123|s3cr3t|abcdefgh1", "HEAD"])
+        .current_dir(m.remote())
+        .output()
+        .unwrap();
+    assert_eq!(all(&grep), "");
+}
+
+#[test]
+fn upload_to_a_profile_and_only_the_chosen_items() {
+    let m = Machine::new();
+    m.secret();
+    m.allow_upload();
+    m.init(&["--profile", "desktop"]);
+    m.write(
+        ".claude/settings.json",
+        r#"{"model": "haiku", "env": {"A": "1"}, "theme": "dark"}"#,
+    );
+    let out = m.upload("9\n2\nx\nd\nd\ny\n");
+    has(
+        &out,
+        &[
+            "Type numbers such as 1 3",
+            "Type c or d.",
+            "+ desktop/claude/settings.json",
+            "Uploaded 1 change",
+        ],
+    );
+    assert_eq!(
+        m.repo_json("desktop/claude/settings.json"),
+        json!({"theme": "dark"})
+    );
+    assert_eq!(m.repo_json("common/claude/settings.json")["model"], "opus");
+    assert_eq!(m.json(".claude/settings.json")["model"], "haiku");
+    assert!(m.ok(&["sync"]).contains("Kept 1 local edit"));
+}
+
+#[test]
+fn upload_changes_only_the_edited_part_of_a_server() {
+    let m = Machine::new();
+    m.secret();
+    m.allow_upload();
+    m.init(&[]);
+    let codex = m
+        .read(".codex/config.toml")
+        .replace("https://docs.example/mcp", "https://docs.example/v2");
+    m.write(
+        ".codex/config.toml",
+        &codex.replace("startup_timeout_sec = 9", "startup_timeout_sec = 20"),
+    );
+    let file = ".gemini/config/mcp_config.json";
+    m.write(file, &m.read(file).replace("fast", "slow"));
+    let out = m.upload("a\ny\n");
+    has(
+        &out,
+        &["MCP server docs", "MCP server local", "Uploaded 2 changes"],
+    );
+    assert!(!out.contains("s3cr3t"), "{out}");
+    let servers = &m.repo_json("common/mcp.json")["mcpServers"];
+    assert_eq!(
+        servers["docs"],
+        json!({"url": "https://docs.example/v2", "headers": {"Authorization": "Bearer ${DOCS_TOKEN}"}})
+    );
+    assert_eq!(servers["local"]["env"]["MODE"], "slow");
+    assert!(
+        m.repo("common/codex/config.toml")
+            .contains("startup_timeout_sec = 20")
+    );
+    has(
+        &m.read(".config/opencode/opencode.json"),
+        &["docs.example/v2", "slow", "s3cr3t-value"],
+    );
+}
+
+#[test]
+fn upload_combines_with_newer_commits_or_stops() {
+    let m = Machine::new();
+    m.secret();
+    m.allow_upload();
+    m.push(&[(
+        "common/AGENTS.md",
+        "one\ntwo\nthree\nfour\nfive\nsix\nseven\n",
+    )]);
+    m.init(&[]);
+    m.write(
+        ".claude/CLAUDE.md",
+        &m.read(".claude/CLAUDE.md").replace("seven", "SEVEN"),
+    );
+    m.write(
+        ".codex/AGENTS.md",
+        &m.read(".codex/AGENTS.md").replace("four", "FOUR"),
+    );
+    m.push(&[
+        (
+            "common/AGENTS.md",
+            "ONE\ntwo\nthree\nfour\nfive\nsix\nseven\n",
+        ),
+        ("common/claude/settings.json", r#"{"model": "new"}"#),
+    ]);
+    has(&m.upload("a\ny\n"), &["Uploaded 2 changes"]);
+    assert_eq!(
+        m.repo("common/AGENTS.md"),
+        "ONE\ntwo\nthree\nFOUR\nfive\nsix\nSEVEN\n"
+    );
+    assert_eq!(m.json(".claude/settings.json")["model"], "new");
+    assert!(
+        m.read(".gemini/AGENTS.md")
+            .contains("ONE\ntwo\nthree\nFOUR")
+    );
+
+    let mine = m.read(".claude/CLAUDE.md").replace("two", "TWO mine");
+    m.write(".claude/CLAUDE.md", &mine);
+    m.push(&[("common/AGENTS.md", "ONE\ntwo theirs\nthree\n")]);
+    let before = m.log();
+    has(
+        &m.upload("1\ny\n"),
+        &["Couldn't combine your changes with newer changes"],
+    );
+    assert_eq!(m.log(), before);
+    assert_eq!(m.read(".claude/CLAUDE.md"), mine);
+    // The checkout is whole again.
+    assert!(m.ok(&["status"]).contains("~/.claude/CLAUDE.md"));
+}
+
+#[test]
+fn upload_can_be_canceled_and_fails_safely() {
+    let m = Machine::new();
+    m.secret();
+    m.init(&[]);
+    let edited = m.read(".claude/CLAUDE.md") + "mine\n";
+    m.write(".claude/CLAUDE.md", &edited);
+    let before = m.log();
+    for answers in ["n\n", "\n", "", "1\nn\n", "a\nd\n"] {
+        assert!(m.upload(answers).contains("Canceled."), "{answers:?}");
+    }
+    assert!(
+        m.fails(&["upload"])
+            .contains("Run `agentcfg upload` in a terminal")
+    );
+    // This machine has no git identity, and later no permission to push.
+    has(&m.upload("1\ny\n"), &["git config --global user.name"]);
+    m.write(
+        ".gitconfig",
+        "[user]\n\tname = Me\n\temail = me@example.com\n",
+    );
+    has(
+        &m.upload("1\ny\n"),
+        &["Couldn't push to", "your own git login"],
+    );
+    assert_eq!(m.log(), before);
+    assert_eq!(m.read(".claude/CLAUDE.md"), edited);
+    assert!(m.ok(&["sync"]).contains("Kept 1 local edit"));
+
+    // Two edits of the same line can't be combined.
+    m.allow_upload();
+    m.write(
+        ".codex/AGENTS.md",
+        &m.read(".codex/AGENTS.md").replace("be brief", "be bold"),
+    );
+    m.write(".claude/CLAUDE.md", &edited.replace("be brief", "be loud"));
+    has(&m.upload("a\ny\n"), &["Upload one of them at a time"]);
+    assert_eq!(m.log(), before);
+}
+
+#[test]
+fn upload_signs_when_the_machines_need_it() {
+    let m = Machine::new();
+    m.git(&["config", "receive.denyCurrentBranch", "updateInstead"]);
+    let key = m.path("key");
+    let made = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&key)
+        .status();
+    assert!(made.unwrap().success());
+    m.write("signers", &format!("me@example.com {}", m.read("key.pub")));
+    let signing = format!("user.signingkey={}", key.display());
+    m.git(&[
+        "-c",
+        "gpg.format=ssh",
+        "-c",
+        "gpg.ssh.program=ssh-keygen",
+        "-c",
+        &signing,
+        "commit",
+        "-q",
+        "-S",
+        "--allow-empty",
+        "-m",
+        "signed",
+    ]);
+    m.init(&["--allowed-signers", m.path("signers").to_str().unwrap()]);
+    m.write(
+        ".claude/CLAUDE.md",
+        &(m.read(".claude/CLAUDE.md") + "mine\n"),
+    );
+    let user = "[user]\n\tname = Me\n\temail = me@example.com\n";
+    m.write(".gitconfig", user);
+    let before = m.log();
+    has(&m.upload("1\ny\n"), &["Couldn't create the commit"]);
+    assert_eq!(m.log(), before);
+    m.write(
+        ".gitconfig",
+        &format!(
+            "{user}\tsigningkey = {}\n[gpg]\n\tformat = ssh\n",
+            key.display()
+        ),
+    );
+    has(&m.upload("1\ny\n"), &["Uploaded 1 change"]);
+    assert!(m.ok(&["sync"]).contains("Up to date"));
 }
 
 #[test]
