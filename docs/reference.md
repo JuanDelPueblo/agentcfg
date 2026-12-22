@@ -7,6 +7,7 @@
 | `agentcfg init <git-url>` | Sets up the machine, syncs it, and turns on background sync |
 | `agentcfg sync` | Syncs now |
 | `agentcfg diff` | Shows every change that the next sync would make |
+| `agentcfg upload` | Sends changes on this machine to the config repo. See [Upload local changes](upload.md) |
 | `agentcfg status` | Shows the last synced commit, warnings, and local edits |
 | `agentcfg doctor` | Finds problems with git, background sync, and each harness |
 | `agentcfg install-service` | Turns on background sync, or updates it after you change `interval` |
@@ -84,8 +85,8 @@ agentcfg stores its own files in these places:
 - **Settings files that you share with agentcfg.** agentcfg changes only the keys that are in your config repo. Your other keys and your comments stay.
 - **Your own skills and MCP servers.** They stay, unless the config repo has one with the same name.
 - **Files that existed before the first sync.** agentcfg copies a file to `~/.local/state/agentcfg/backups/` before it replaces it.
-- **Local edits to synced files.** The next sync undoes them and keeps a copy in the backups.
-- **Local edits to synced keys in a settings file.** The next sync resets them. `agentcfg status` lists the keys, but there is no copy of the old value.
+- **Local edits to synced files and settings.** They stay until the config repo changes the same file or setting. Then agentcfg copies your version to the backups and replaces it. `agentcfg status` lists the edits that stayed and the ones that were replaced. An MCP server counts as one setting.
+- **Synced files and settings that you delete.** The next sync brings them back. To remove one, delete it in the config repo.
 - **Things that you remove from the config repo.** agentcfg removes them from each machine if it wrote them.
 - **A commit with a mistake.** agentcfg doesn't apply it and keeps the last commit that worked.
 

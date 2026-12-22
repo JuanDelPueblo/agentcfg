@@ -573,10 +573,7 @@ fn local_edits_stay_until_the_repo_changes_them() {
     );
     let out = m.ok(&["sync"]);
     assert!(out.contains("Up to date"), "{out}");
-    assert!(
-        out.contains("Kept 2 local edits. Run `agentcfg upload`"),
-        "{out}"
-    );
+    assert!(out.contains("Kept 2 local edits. To share"), "{out}");
     assert_eq!(m.read(".claude/CLAUDE.md"), "tweaked\n");
     assert_eq!(m.json(".claude/settings.json")["model"], "haiku");
     let status = m.ok(&["status"]);

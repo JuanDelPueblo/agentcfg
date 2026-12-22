@@ -2,6 +2,8 @@
 
 This guide shows how to change the config that all your machines share. Every change works the same way: edit a file, commit, and push. Each machine picks it up within about five minutes.
 
+You can also make a change on one machine first and then send it to the config repo. See [Upload local changes](upload.md).
+
 ## Prerequisites
 
 - A config repo that at least one machine syncs. See [Get started](get-started.md).
@@ -205,7 +207,11 @@ agentcfg doesn't know a file or folder with that name. Compare it with the table
 
 **A local edit disappeared**
 
-The config repo always wins over local edits to the things it manages. Run `agentcfg status` to see what was replaced. Copies of replaced files are in `~/.local/state/agentcfg/backups`. Make the change in the config repo to keep it.
+A local edit stays until the config repo changes the same file or setting. Then the config repo wins. Run `agentcfg status` to see what was replaced. Your version is in `~/.local/state/agentcfg/backups`. To keep your next edit, [upload it](upload.md).
+
+**One machine doesn't get a change**
+
+That machine may have a local edit of the same item from before. Run `agentcfg status` on it to see its local edits.
 
 **Claude Code asks for permission for an MCP tool that you already allowed**
 
@@ -217,5 +223,6 @@ T3 Code does this when its Antigravity profile has an MCP server or a hook. Your
 
 ## Next steps
 
+- [Upload local changes](upload.md) sends edits from a machine to the config repo.
 - [Reference](reference.md) lists the files that agentcfg writes on each machine.
 - [Sync only signed commits](signed-commits.md) limits who can change your machines.

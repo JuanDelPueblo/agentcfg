@@ -10,7 +10,7 @@ Your config repo can contain hooks and MCP servers, and both run programs. Someo
 
 ## Sign your commits
 
-Run these commands inside your copy of the config repo.
+Run these commands inside your copy of the config repo. If you use [`agentcfg upload`](upload.md) on a machine, run them there with `git config --global`, because agentcfg has its own copy of the config repo.
 
 1. Tell git to sign with SSH:
 

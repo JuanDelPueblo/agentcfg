@@ -203,4 +203,5 @@ systemd can't reach your user session. This happens when you switch users with `
 ## Next steps
 
 - [Edit your config repo](config-repo.md) to add your own instructions, skills, and MCP servers.
+- [Upload local changes](upload.md) to send the skills, MCP servers, and settings that you already have on this machine to the config repo.
 - [Sync only signed commits](signed-commits.md) for extra protection.

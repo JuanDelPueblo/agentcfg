@@ -416,7 +416,7 @@ fn print_changes(paths: &Paths, outcome: &Outcome) {
 fn print_kept(outcome: &Outcome) {
     if !outcome.kept.is_empty() {
         let edits = count(outcome.kept.len() as i64, "local edit");
-        println!("Kept {edits}. Run `agentcfg upload` to share them with your other machines.");
+        println!("Kept {edits}. To share with your other machines, run `agentcfg upload`.");
     }
 }
 

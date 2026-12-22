@@ -94,7 +94,13 @@ fn check_sync(paths: &Paths, config: &Config, report: &mut Report) {
                 report.fail(format!("{}: {problem}", paths.show(path)));
             }
             if outcome.problems.is_empty() && outcome.changes.is_empty() {
-                report.ok("Files match the last synced commit.");
+                report.ok(match outcome.kept.len() {
+                    0 => "Files match the last synced commit.".to_string(),
+                    number => format!(
+                        "Files match the last synced commit, except for {}. To share, run `agentcfg upload`.",
+                        count(number as i64, "local edit")
+                    ),
+                });
             } else if !outcome.changes.is_empty() {
                 report.warn(format!(
                     "The next sync will undo {}. Run `agentcfg diff` to see them.",

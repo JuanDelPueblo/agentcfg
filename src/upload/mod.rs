@@ -325,12 +325,8 @@ fn ask(question: &str) -> Result<Option<String>> {
 
 fn list(items: &[Item], blocked: &[Item]) -> String {
     let mut out = String::new();
-    let width = |items: &[Item], of: fn(&Item) -> usize, limit: usize| {
-        items.iter().map(of).max().unwrap_or(0).min(limit)
-    };
     let name = |item: &Item| item.name.chars().count();
-    let wide = width(items, name, 44);
-    let row = |number: usize, item: &Item| {
+    let row = |number: usize, item: &Item, wide: usize| {
         let mut line = format!("  {number:>2}  ");
         if !item.kind.is_empty() {
             line += &format!("{:<10}  ", item.kind);
@@ -342,16 +338,16 @@ fn list(items: &[Item], blocked: &[Item]) -> String {
         line.trim_end().to_string() + "\n"
     };
     for (title, new) in [("Edited", false), ("Only on this machine", true)] {
-        let mut rows = items
-            .iter()
-            .enumerate()
-            .filter(|(_, i)| i.kind.is_empty() != new)
-            .peekable();
-        if rows.peek().is_some() {
-            out += &format!("\n{}\n", paint(if new { GREEN } else { YELLOW }, title));
-        }
+        let rows = items.iter().enumerate();
+        let rows: Vec<_> = rows
+            .filter(|(_, item)| item.kind.is_empty() != new)
+            .collect();
+        let Some(wide) = rows.iter().map(|(_, item)| name(item)).max() else {
+            continue;
+        };
+        out += &format!("\n{}\n", paint(if new { GREEN } else { YELLOW }, title));
         for (index, item) in rows {
-            out += &row(index + 1, item);
+            out += &row(index + 1, item, wide.min(44));
         }
     }
     if !blocked.is_empty() {

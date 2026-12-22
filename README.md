@@ -2,7 +2,7 @@
 
 agentcfg keeps the global config of your coding agents the same on all your Linux desktops and servers. It is for people who use Claude Code, Codex, Antigravity, or OpenCode on more than one machine, with or without [T3 Code](https://github.com/pingdotgg/t3code).
 
-You keep instructions, skills, MCP servers, hooks, and settings in one git repo. Each machine checks that repo every five minutes and updates its own config files.
+You keep instructions, skills, MCP servers, hooks, and settings in one git repo. Each machine checks that repo every five minutes and updates its own config files. You can also change something on one machine and upload it to the repo.
 
 ## Quick start
 
@@ -26,6 +26,7 @@ Anyone who can push to your config repo can run code on all your machines, so ke
 
 - [Get started](docs/get-started.md): set up a desktop or a server, step by step.
 - [Edit your config repo](docs/config-repo.md): add instructions, skills, MCP servers, secrets, and hooks.
+- [Upload local changes](docs/upload.md): send an edit, a skill, or an MCP server from one machine to all the others.
 - [Sync only signed commits](docs/signed-commits.md): protect your machines if someone gets into your git account.
 - [Reference](docs/reference.md): every command, setting, and file location, and how to remove agentcfg.
 - [Development](docs/development.md): how agentcfg works, why it was built this way, and how to test it.

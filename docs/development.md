@@ -11,23 +11,40 @@ agentcfg is a small Rust program that systemd starts every few minutes. It does 
 5. `src/apply.rs` compares the plan with the disk and with the record of the last sync (`State`). It then writes the differences.
 6. `src/doc.rs` edits single keys in JSON and TOML files and keeps the comments and the order of the other keys.
 
-Four more files support the commands:
+These files support the other commands:
 
 - `src/preview.rs` describes the changes for a person: the summary that `agentcfg init` shows, and the details that `agentcfg diff` shows. The plan labels each path with its agent and purpose (`Label`), and the preview uses these labels to group the changes.
 - `src/service.rs` installs the systemd timer.
 - `src/doctor.rs` runs the checks of `agentcfg doctor`.
+- `src/upload/` sends local changes to the config repo. `find.rs` collects the changes, `server.rs` translates MCP servers and keeps secrets out, and `mod.rs` asks what to send and makes the commit.
 - `src/update.rs` replaces the program with the newest release. It downloads with `curl`, like `install.sh`, so agentcfg needs no library for HTTPS.
 
-If the newest commit can't be fetched or used, the sync goes on with the last good commit. This still undoes local edits, but the command reports the error and exits with a failure, so the problem shows up in systemd.
+If the newest commit can't be fetched or used, the sync goes on with the last good commit. The command still brings back deleted files, but it reports the error and exits with a failure, so the problem shows up in systemd.
 
 ## How ownership works
 
-The record of the last sync is in `~/.local/state/agentcfg/state.json`. It holds a hash of every file and key that agentcfg wrote, and never the value itself, because a value can be a secret. The hash answers two questions:
+The record of the last sync is in `~/.local/state/agentcfg/state.json`. It holds a hash of every file and key that agentcfg wrote, and never the value itself, because a value can be a secret. The hash answers three questions:
 
 - **May agentcfg delete this?** Only if the record lists it.
 - **Did someone edit this?** Only if the hash on disk differs from the recorded hash.
+- **Did the config repo change this?** Only if the hash of the new value differs from the recorded hash.
+
+A local edit stays as long as the config repo doesn't change the same item. When both changed, the config repo wins, and the local version goes to the backups.
+
+MCP servers are kept or replaced as a whole. A mix of a local edit and the version from the repo could have both a command and a URL.
 
 Skills and MCP servers are owned as a whole. When the repo removes a server, agentcfg also deletes the keys that the harness added to it. Codex refuses to start when it finds half a server in its config.
+
+## How an upload works
+
+An upload runs the steps of a sync backwards:
+
+1. `find.rs` compares the machine with the last synced commit. Each difference becomes an item with edits of files in the config repo. For example, `~/.codex/AGENTS.md` is joined from several files, so each changed line goes back to the file that it came from.
+2. The chosen edits are made in the checkout. agentcfg then builds a plan from the result, so an upload can't break the config repo for the other machines.
+3. Git commits the edits on top of the last synced commit and moves that commit onto the newest one. If both changed the same lines, the upload stops and nothing is sent.
+4. After the push, a normal sync gives the change to the other agents on the machine.
+
+A secret must never reach the config repo. The secrets of an MCP server move to `secrets.env`, and the repo gets `${NAME}`. Any other text that contains a value from `secrets.env`, or that looks like a token, can't be uploaded. This is checked for each item, and again for every new line right before the confirmation.
 
 ## Design decisions
 
@@ -40,6 +57,8 @@ Skills and MCP servers are owned as a whole. When the repo removes a server, age
 - **Hooks in each harness's own format.** Events, tool names, and input differ too much to translate them reliably.
 - **A short summary before the first sync.** The first version printed every change in full. That was too long to read, and it hid the few files that would be replaced. The summary now shows those files and the programs that can run, and the details are one key away.
 - **No control characters in the preview.** Text from the config repo could contain terminal codes that hide a line or move the cursor. The preview replaces them, so that it always shows what will really be written.
+- **Upload asks, and never runs in the background.** Hooks and MCP servers run code on every machine, so a person has to confirm what is sent.
+- **Upload uses your own git login.** The deploy key stays read-only, so background sync can't change the config repo.
 - **Codex hook approval stays with the user.** agentcfg could mark a hook as trusted, but that would switch off a safety check of Codex. `agentcfg doctor` asks Codex which hooks still need approval instead.
 
 ## Test your changes
@@ -81,7 +100,7 @@ This script also uses a temporary home folder. `tests/systemd.sh` tests the real
 4. Tag the commit with the same version, and push the tag:
 
    ```sh
-   git tag v0.1.0 && git push origin v0.1.0
+   git tag v0.2.0 && git push origin v0.2.0
    ```
 
 CI tests the tag again, builds the program for x86-64 and ARM64, and publishes the release. `install.sh` always downloads the newest release.
