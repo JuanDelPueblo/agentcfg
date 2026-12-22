@@ -1,6 +1,8 @@
 //! Translates MCP servers from the format of a harness, and moves their secrets out.
 
-use super::secret::{is_harmless, is_reference, is_secret_name, looks_random, looks_secret};
+use super::secret::{
+    has_scheme, is_harmless, is_reference, is_secret_name, looks_random, looks_secret,
+};
 use crate::config::Harness;
 use crate::doc::{KeyPath, leaves};
 use crate::secrets::Secrets;
@@ -134,6 +136,8 @@ pub struct Protector<'a> {
     pub names: &'a Names,
     /// Names that the repo already uses. Another server may expect another value there.
     pub reserved: &'a BTreeSet<String>,
+    /// Names that this server already refers to in the repo.
+    pub used: BTreeSet<String>,
     /// The folder of the hook scripts on this machine.
     pub hooks: String,
     /// The secrets of this server that are not in `secrets.env` yet.
@@ -166,7 +170,7 @@ impl Protector<'_> {
 
     pub fn plain(&self, value: &str) -> String {
         let value = value.replace(&self.hooks, "${AGENTCFG_HOOKS}");
-        self.known.to_references(&value)
+        self.known.to_references(&value, &self.used)
     }
 
     /// Gives a secret a name, and returns the reference to it.
@@ -206,7 +210,7 @@ impl Protector<'_> {
         }
         // A random id is public when the name says so, as in TEAM_ID.
         let id = name.to_ascii_lowercase().ends_with("id");
-        let secret = is_secret_name(name) && !is_harmless(&value);
+        let secret = (is_secret_name(name) && !is_harmless(&value)) || has_scheme(&value);
         if secret || looks_secret(&value) || (looks_random(&value) && !id) {
             return self.move_out(&upper(name), &value);
         }
@@ -285,7 +289,7 @@ impl Protector<'_> {
             let name = upper(flag.trim_start_matches('-'));
             return self.move_out(&format!("{}_{name}", upper(self.server)), &arg);
         }
-        if looks_secret(&arg) || looks_random(&arg) {
+        if looks_secret(&arg) || looks_random(&arg) || has_scheme(&arg) {
             return self.move_out(&format!("{}_SECRET", upper(self.server)), &arg);
         }
         arg
@@ -412,6 +416,7 @@ mod tests {
             known: &known,
             names: &names,
             reserved: &BTreeSet::from(["DB_PASS".to_string()]),
+            used: BTreeSet::new(),
             hooks: "/home/me/hooks".into(),
             new: Vec::new(),
             problem: None,
@@ -505,6 +510,7 @@ mod tests {
             known: &known,
             names: &names,
             reserved: &BTreeSet::from(["DB_PASS".to_string()]),
+            used: BTreeSet::new(),
             hooks: "/hooks".into(),
             new: Vec::new(),
             problem: None,

@@ -40,13 +40,15 @@ pub fn secret_in_file(
         | "properties" => Place::Data,
         _ => Place::Code,
     };
+    // In a style sheet, `--token-color` is the name of a color.
+    let style = ["css", "scss", "less"].contains(&end);
     let known: BTreeSet<&str> = old.lines().collect();
     let mut lines = new
         .lines()
         .enumerate()
         .filter(|(_, line)| !known.contains(line));
     let found = lines.find(|(_, line)| {
-        secrets.found_in(line) || looks_secret(line) || has_named_secret(line, place)
+        secrets.found_in(line) || looks_secret(line) || (!style && has_named_secret(line, place))
     });
     if let Some((number, _)) = found {
         return Some(format!("{} line {}", clean(file), number + 1));
@@ -61,8 +63,24 @@ pub fn secret_in_file(
 pub fn secret_in_setting(text: &str, secrets: &Secrets) -> bool {
     // Random parts are common in settings, for example in the names of tools. In a URL they often
     // are the secret itself.
-    let url = text.contains("://") && looks_random(text);
-    secrets.found_in(text) || looks_secret(text) || url || has_named_secret(text, Place::Data)
+    let mut parts = text.split([' ', '"', '\'', ',', '(', ')']);
+    let url = parts.any(|part| part.contains("://") && looks_random(part));
+    url || secrets.found_in(text)
+        || looks_secret(text)
+        || has_scheme(text)
+        || has_named_secret(text, Place::Data)
+}
+
+/// Whether the text is the value of an authorization header, whatever its name is.
+pub fn has_scheme(text: &str) -> bool {
+    let Some((scheme, value)) = text.trim().split_once(' ') else {
+        return false;
+    };
+    let value = value.trim();
+    ["bearer", "basic"].contains(&&*scheme.to_ascii_lowercase())
+        && !value.contains(' ')
+        && value.len() >= 4
+        && !is_reference(value)
 }
 
 struct Named {
@@ -86,16 +104,28 @@ fn has_named_secret(line: &str, place: Place) -> bool {
         if !secret_name || !is_literal(value) {
             return false;
         }
-        let mixed = value.len() >= 8
-            && value.chars().any(char::is_alphabetic)
-            && value.chars().any(|c| c.is_ascii_digit());
+        let digits = value.chars().any(|c| c.is_ascii_digit());
+        let mixed = value.len() >= 8 && digits && value.chars().any(char::is_alphabetic);
+        // A variable, a call or an element of a list, such as `$token`, `load()` or `config.token`.
+        let expression = value.starts_with('$')
+            || value.contains(['(', ')', '[', ']', '{'])
+            || (value.contains('.') && !digits);
         match place {
-            Place::Prose => mixed && !value.contains(['(', '[', '.']),
-            Place::Data => true,
-            // Without quotes this is a variable or a call, except in a shell script.
-            Place::Code => {
-                named.quoted || ((shell || named.flag) && !value.contains(['(', '[', '.']))
+            Place::Prose => mixed && !expression,
+            Place::Data if named.quoted => {
+                let template = (value.starts_with('<') && value.ends_with('>'))
+                    || value.starts_with("{{")
+                    || (value.starts_with('%') && value.ends_with('%'));
+                !template
             }
+            Place::Data => !value.starts_with(['<', '{', '[', '(', '%']),
+            Place::Code if named.quoted => {
+                // The name of a field, as in `TOKEN_KEY = "auth_token"`.
+                let field = !digits && is_secret_setting(value);
+                !value.starts_with(['$', '<', '{', '%']) && !field
+            }
+            // Without quotes this is a variable or a call, except in a shell script.
+            Place::Code => (shell || named.flag) && !expression,
         }
     })
 }
@@ -118,7 +148,6 @@ fn is_literal(value: &str) -> bool {
         "change-me",
     ];
     !placeholder.iter().any(|word| lower.contains(word))
-        && !value.starts_with(['<', '{', '[', '(', '%'])
 }
 
 /// Whether the value is itself the name of a variable, such as `EXA_API_KEY`. Some settings hold the
@@ -170,6 +199,7 @@ pub fn is_harmless(value: &str) -> bool {
         "env",
         "test",
         "enter",
+        "inherit",
         "header",
         "query",
         "cookie",
@@ -224,45 +254,68 @@ fn named_values(line: &str) -> Vec<Named> {
     // Returns the value and whether it is quoted. Quotes inside JSON text have a backslash.
     let value = |text: &str| -> (String, bool) {
         let text = text.trim_start_matches([' ', '\\']);
-        let inner = text.trim_start_matches(QUOTES);
-        let quoted = inner.len() < text.len();
-        let stop = |c: char| QUOTES.contains(&c) || c == '\\' || (!quoted && " ,;".contains(c));
-        let whole = inner.split(stop).next().unwrap_or_default().trim();
-        let mut words = inner.split(|c: char| QUOTES.contains(&c) || " ,;\\".contains(c));
-        let first = words.next().unwrap_or_default();
-        if ["bearer", "basic", "token"].contains(&&*first.to_ascii_lowercase()) {
+        let quote = text.chars().next().filter(|c| QUOTES.contains(c));
+        let whole = match quote {
+            Some(quote) => text[1..].split([quote, '\\']).next(),
+            None => text
+                .split(|c: char| QUOTES.contains(&c) || " ,;\\".contains(c))
+                .next(),
+        };
+        let whole = whole.unwrap_or_default().trim();
+        let mut words = whole.split(' ');
+        let first = words.next().unwrap_or_default().to_ascii_lowercase();
+        if quote.is_some() && ["bearer", "basic", "token"].contains(&&*first) {
             return (words.next().unwrap_or_default().to_string(), true);
         }
+        if quote.is_none() && ["bearer", "basic"].contains(&&*first) {
+            let rest = text[whole.len()..].trim_start();
+            let stop = |c: char| QUOTES.contains(&c) || " ,;\\".contains(c);
+            return (
+                rest.split(stop).next().unwrap_or_default().to_string(),
+                true,
+            );
+        }
         // Several words are a sentence, such as the label of a password field.
-        let sentence = quoted && whole.contains(' ');
+        let sentence = whole.contains(' ');
         (
             if sentence {
                 String::new()
             } else {
                 whole.to_string()
             },
-            quoted,
+            quote.is_some(),
         )
     };
-    let mut out = Vec::new();
-    for (at, _) in line.match_indices([':', '=']) {
-        let after = &line[at + 1..];
-        // Not an assignment: `==`, `=>`, `::` and `://`.
-        if after.starts_with(['=', '>', ':', '/'])
-            || line[..at].ends_with(['=', ':', '!', '<', '>'])
-        {
-            continue;
-        }
-        let before = line[..at].trim_end_matches([' ', '\\', '"', '\'', '`']);
-        let start = before
+    // Returns the name at the end of a text, and what is in front of it.
+    let name_at_end = |text: &str| -> (String, usize) {
+        // Also skips the end of `config["name"]`.
+        let text = text.trim_end_matches([' ', '\\', '"', '\'', '`', ']', '?', '!']);
+        let start = text
             .char_indices()
             .rev()
             .take_while(|(_, c)| part(*c))
-            .last()
-            .map_or(at, |(i, _)| i);
-        let name = line[start.min(before.len())..before.len()].to_string();
+            .last();
+        let start = start.map_or(text.len(), |(i, _)| i);
+        (text[start..].to_string(), start)
+    };
+    let mut out = Vec::new();
+    for (at, separator) in line.match_indices([':', '=']) {
+        let (before, after) = (&line[..at], &line[at + 1..]);
+        // Not an assignment: `==`, `=>`, `::` and `://`.
+        if after.starts_with(['=', '>', ':', '/']) || before.ends_with(['=', ':', '!', '<', '>']) {
+            continue;
+        }
+        let (mut name, start) = name_at_end(before);
+        // A type may stand between the name and the value, as in `apiKey: string = "abc"`.
+        if separator == "="
+            && let Some(typed) = before[..start]
+                .trim_end_matches([' ', '&'])
+                .strip_suffix(':')
+        {
+            name = name_at_end(typed).0;
+        }
         let flag = name.starts_with("--");
-        let tight = before.len() == at && !after.starts_with(' ');
+        let tight = before.ends_with(part) && !after.starts_with(' ');
         let (value, quoted) = value(after);
         out.push(Named {
             name,
@@ -277,7 +330,9 @@ fn named_values(line: &str) -> Vec<Named> {
         let rest = &line[at + 2 + name.len()..];
         if !name.is_empty() && rest.starts_with([' ', '"', '\'', '\\']) {
             let rest = rest.trim_start_matches(['"', '\'', ',', ' ', '\\']);
-            if !rest.starts_with('-') {
+            // In `add_argument("--token", help="...")`, an option of the call follows.
+            let option = rest.trim_start_matches(part).starts_with('=');
+            if !rest.starts_with('-') && !option {
                 let (value, quoted) = value(rest);
                 out.push(Named {
                     name,
@@ -420,7 +475,36 @@ fn words(name: &str) -> Vec<String> {
             word.push(c.to_ascii_lowercase());
         }
     }
+    // `API_KEY_PROD` and `DB_PASSWORD2` are still a key and a password.
+    for word in &mut words {
+        let end = word.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+        word.truncate(end);
+    }
     words.retain(|word| !word.is_empty());
+    let variant = [
+        "prod",
+        "production",
+        "dev",
+        "development",
+        "live",
+        "staging",
+        "stage",
+        "test",
+        "main",
+        "default",
+        "new",
+        "old",
+        "backup",
+        "primary",
+        "secondary",
+    ];
+    while words.len() > 1
+        && words
+            .last()
+            .is_some_and(|word| variant.contains(&word.as_str()))
+    {
+        words.pop();
+    }
     words
 }
 
@@ -435,13 +519,15 @@ pub fn is_secret_name(name: &str) -> bool {
 fn holds_a_name(words: &[String]) -> bool {
     const LAST: &[&str] = &[
         "helper", "file", "path", "name", "limit", "type", "count", "budget", "var", "vars", "env",
-        "ttl", "command", "id", "store", "url", "endpoint", "header", "headers", "field", "prefix",
-        "size", "length", "index",
+        "ttl", "command", "id", "store", "url", "endpoint", "field", "prefix", "size", "length",
+        "index",
     ];
     let last = words.last().map(String::as_str).unwrap_or_default();
     let env_key = words.len() >= 2 && words[words.len() - 2] == "env" && last == "key";
     let webhook = words.iter().any(|word| word == "webhook" || word == "dsn");
-    env_key || (LAST.contains(&last) && !webhook)
+    // Vault calls one half of a login the secret id.
+    let secret_id = words.ends_with(&["secret".to_string(), "id".to_string()]);
+    env_key || (LAST.contains(&last) && !webhook && !secret_id)
 }
 
 /// Like `is_secret_name`, for settings and code. There, a plain `key` is any kind of key.
@@ -500,7 +586,7 @@ pub fn is_secret_setting(name: &str) -> bool {
         .unwrap_or_default();
     words.iter().any(|word| {
         ANYWHERE.contains(&word.as_str()) || ENDINGS.iter().any(|end| word.ends_with(end))
-    }) || ["pass", "pwd", "pat", "cookie"].contains(&last)
+    }) || ["pass", "pwd", "pw", "pat", "cookie"].contains(&last)
         || (["key", "keys"].contains(&last) && BEFORE_KEY.contains(&before))
 }
 
@@ -570,6 +656,10 @@ mod tests {
             "accesskey",
             "BASIC_AUTH",
             "MYSQL_PWD",
+            "VAULT_SECRET_ID",
+            "API_KEY_PROD",
+            "DB_PASSWORD2",
+            "DB_PASS_PROD",
             "GH_PAT",
         ] {
             assert!(is_secret_name(name), "{name}");
@@ -623,6 +713,14 @@ mod tests {
             ("deploy.sh", "API_KEY='summer-rain-falls'"),
             ("deploy", "#!/bin/sh\nrun --token hunter2"),
             ("run.py", "password = \"correct-horse-battery\""),
+            ("run.py", "os.environ[\"EXA_API_KEY\"] = \"7f3c9a1e-1b2c\""),
+            ("run.ts", "const apiKey: string = \"7f3c9a1e-1b2c\";"),
+            ("run.py", "API_KEY: str = \"summer-rain-1\""),
+            ("run.sh", "export ZAI_API_KEY=8f14e45fceea.Xk29abQ7"),
+            ("SKILL.md", "export ZAI_API_KEY=8f14e45fceea.Xk29abQ7"),
+            ("a.json", r#""password": "it's-S3cret-99""#),
+            ("a.json", r#""password": "%tRw92kLmQ""#),
+            ("a.json", r#""api_key_prod": "summer-rain-1""#),
             ("token.txt", "0a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d\n"),
         ] {
             assert!(secret(file, line), "{file}: {line}");
@@ -657,6 +755,24 @@ mod tests {
                 "run.sh",
                 "curl -H \"Authorization: Bearer $GITHUB_TOKEN\" https://x",
             ),
+            (
+                "run.py",
+                "parser.add_argument(\"--token\", help=\"API token\")",
+            ),
+            ("run.py", "parser.add_argument(\"--api-key\", default=None)"),
+            ("run.py", "p.add_argument(\"--password\", required=True)"),
+            ("run.py", "args = [\"--token\", token]"),
+            ("run.sh", "curl-it --token \"$token\""),
+            ("run.sh", "API_KEY=\"$api_key\""),
+            ("run.sh", "TOKEN=\"$(get_token)\""),
+            ("run.js", "const TOKEN_KEY = \"auth_token\";"),
+            ("a.css", "--shiki-token-keyword: #d73a49;"),
+            ("a.yml", "secrets: inherit"),
+            ("a.yml", "token: ${{ secrets.GITHUB_TOKEN }}"),
+            (
+                "a.json",
+                r#""password": "<password>", "token": "{{token}}""#,
+            ),
             ("SKILL.md", "Set `API_KEY=your-key-1234` and token: string."),
             (
                 "SKILL.md",
@@ -665,6 +781,46 @@ mod tests {
             ("SKILL.md", "See commit 8f14e45fceea167a5a36dedd4bea2543."),
         ] {
             assert!(!secret(file, line), "{file}: {line}");
+        }
+    }
+
+    #[test]
+    fn checks_settings_as_a_whole_but_urls_alone() {
+        let secret = |text: &str| secret_in_setting(text, &Secrets::default());
+        for text in [
+            r#"["push","--token","hunter2"]"#,
+            "Bearer mcp_Xk29-abQ7-fLw81-Zp",
+            "curl https://x.example/s/Zk3kq9Xw2LmN8vRt5YpB1c",
+        ] {
+            assert!(secret(text), "{text}");
+        }
+        for text in [
+            r#"["Bash(curl http://localhost:3000/*)","mcp__7f3c9a1e-1b2c-4d5e-8f90-0123456789ab__search"]"#,
+            "Bearer ${TOKEN}",
+            "basic",
+        ] {
+            assert!(!secret(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn odd_text_does_not_crash() {
+        let parts = [
+            "é", "\"", "'", "\\", "=", ":", "--", "token", "日本", "]", "$", "{", " ", "Bearer",
+            "@", "://", "\u{202e}",
+        ];
+        let mut seed: usize = 7;
+        for _ in 0..20_000 {
+            let mut text = String::new();
+            for _ in 0..8 {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345) % 2_147_483_648;
+                text += parts[(seed >> 8) % parts.len()];
+            }
+            for file in ["a.md", "a.json", "a.py"] {
+                secret_in_file(file, None, text.as_bytes(), &Secrets::default());
+            }
+            secret_in_setting(&text, &Secrets::default());
+            is_secret_name(&text);
         }
     }
 

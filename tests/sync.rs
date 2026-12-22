@@ -1699,6 +1699,52 @@ cli_auth_credentials_store = \"keyring\"
 }
 
 #[test]
+fn a_password_that_is_an_ordinary_word_does_not_rewrite_other_text() {
+    let m = Machine::new();
+    m.write(
+        ".config/agentcfg/secrets.env",
+        "DB_PASSWORD=postgres\nADMIN_PASS=app\nDOCS_TOKEN=x\n",
+    );
+    m.allow_upload();
+    m.init(&[]);
+    m.write(".claude.json", r#"{"mcpServers": {
+        "pg": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-postgres", "postgresql://localhost/app", "--conn=db=postgres;pw=postgres"]},
+        "bridge": {"command": "npx", "args": ["mcp-remote", "https://x.example/mcp", "--header", "Authorization:${AUTH_HEADER}"],
+                   "env": {"AUTH_HEADER": "Bearer mcp_Xk29-abQ7-fLw81-Zp", "API_KEY_PROD": "summer-rain"}}
+    }}"#);
+    m.write(
+        ".claude/skills/db/SKILL.md",
+        "---\nname: db\n---\nUse the postgres app.\n",
+    );
+    let out = m.upload("a\ny\n");
+    has(&out, &["Uploaded 3 changes", "AUTH_HEADER"]);
+    let servers = &m.repo_json("common/mcp.json")["mcpServers"];
+    assert_eq!(
+        servers["pg"]["args"],
+        json!([
+            "-y",
+            "@modelcontextprotocol/server-postgres",
+            "postgresql://localhost/app",
+            "--conn=db=postgres;pw=${DB_PASSWORD}"
+        ])
+    );
+    assert_eq!(
+        servers["bridge"]["env"],
+        json!({"AUTH_HEADER": "${AUTH_HEADER}", "API_KEY_PROD": "${API_KEY_PROD}"})
+    );
+    for secret in ["Xk29", "summer-rain"] {
+        assert!(
+            !out.contains(secret) && !pushed(&m).contains(secret),
+            "{secret}"
+        );
+    }
+    has(
+        &m.read(".codex/config.toml"),
+        &["Bearer mcp_Xk29-abQ7-fLw81-Zp", "pw=postgres"],
+    );
+}
+
+#[test]
 fn no_harnesses_removes_everything_synced() {
     let m = Machine::new();
     m.secret();

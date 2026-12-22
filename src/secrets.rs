@@ -102,20 +102,27 @@ impl Secrets {
         self.values.insert(name, value);
     }
 
-    /// Whether the value of a secret appears in the text.
+    /// Whether the value of a secret appears in the text. A password that is an ordinary word, such
+    /// as `postgres`, says nothing here.
     pub fn found_in(&self, text: &str) -> bool {
-        let mut secrets = self.secret_values(6);
-        secrets.any(|(_, value)| !positions(text, value).is_empty())
+        let mut secrets = self.secret_values();
+        secrets.any(|(_, value)| {
+            value.len() >= 6 && !is_plain(value) && !positions(text, value).is_empty()
+        })
     }
 
-    /// Replaces the values of known secrets with `${NAME}`.
-    pub fn to_references(&self, text: &str) -> String {
-        let mut values: Vec<_> = self.secret_values(3).collect();
+    /// Replaces the values of known secrets with `${NAME}`. `used` has the names that the text
+    /// referred to before. Any other password that is an ordinary word is only replaced where it is
+    /// clearly the password, as in `pw=postgres`.
+    pub fn to_references(&self, text: &str, used: &BTreeSet<String>) -> String {
+        let mut values: Vec<_> = self.secret_values().filter(|(_, v)| v.len() >= 3).collect();
         values.sort_by_key(|(_, value)| std::cmp::Reverse(value.len()));
         let mut text = text.to_string();
         for (name, value) in values {
             for at in positions(&text, value).into_iter().rev() {
-                text.replace_range(at..at + value.len(), &format!("${{{name}}}"));
+                if used.contains(name) || !is_plain(value) || after_secret_name(&text[..at]) {
+                    text.replace_range(at..at + value.len(), &format!("${{{name}}}"));
+                }
             }
         }
         text
@@ -123,13 +130,13 @@ impl Secrets {
 
     /// `secrets.env` can also hold ordinary values, such as the name of a server. Those appear in
     /// other text without being secret.
-    fn secret_values(&self, min: usize) -> impl Iterator<Item = (&String, &String)> {
-        self.values.iter().filter(move |(name, value)| {
+    fn secret_values(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.values.iter().filter(|(name, value)| {
             let mixed = value.len() >= 10
                 && value.chars().any(|c| c.is_ascii_digit())
                 && value.chars().any(char::is_alphabetic)
                 && !value.contains(['.', '/', ' ']);
-            value.len() >= min && (is_secret_name(name) || looks_secret(value) || mixed)
+            is_secret_name(name) || looks_secret(value) || mixed
         })
     }
 
@@ -170,6 +177,21 @@ impl Secrets {
     }
 }
 
+/// Whether a value has only letters or only digits, like a word or a year.
+fn is_plain(value: &str) -> bool {
+    value.chars().all(char::is_alphabetic) || value.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Whether the text ends with the name of a secret and `=` or `:`.
+fn after_secret_name(before: &str) -> bool {
+    let Some(before) = before.strip_suffix(['=', ':']) else {
+        return false;
+    };
+    let part = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    let start = before.trim_end_matches(part).len();
+    is_secret_name(&before[start..])
+}
+
 /// Finds a secret in a text. A short one only counts as a whole word.
 fn positions(text: &str, value: &str) -> Vec<usize> {
     let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
@@ -177,7 +199,8 @@ fn positions(text: &str, value: &str) -> Vec<usize> {
     found
         .filter(|at| {
             let (before, after) = (&text[..*at], &text[at + value.len()..]);
-            value.len() >= 8 || !(word(before.chars().next_back()) || word(after.chars().next()))
+            (value.len() >= 8 && !is_plain(value))
+                || !(word(before.chars().next_back()) || word(after.chars().next()))
         })
         .collect()
 }

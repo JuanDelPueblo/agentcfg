@@ -514,6 +514,7 @@ impl<'a> Finder<'a> {
         let servers = self.source.servers()?;
         let repo = Server::read(Harness::Claude, servers.get(name).unwrap_or(&Value::Null))?;
         let mut protector = self.protector(name);
+        protector.used = references(&repo.standard());
         let mut edits: Vec<Edit> = Vec::new();
         let mut hidden = None;
         let mut set =
@@ -630,6 +631,7 @@ impl<'a> Finder<'a> {
             known: self.secrets,
             names: &self.names,
             reserved: &self.reserved,
+            used: BTreeSet::new(),
             hooks: self.paths.hooks().to_string_lossy().into_owned(),
             new: Vec::new(),
             problem: None,
