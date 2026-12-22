@@ -72,16 +72,18 @@ The other agents on this machine get the change right away. Your other machines 
 
 agentcfg keeps passwords and tokens out of the config repo:
 
-- **MCP servers.** The value of a header or variable that holds a secret moves to `~/.config/agentcfg/secrets.env` on this machine. The config repo only gets its name, such as `${LINEAR_TOKEN}`. Add the value to the same file on your other machines, or they skip the server.
-- **Everything else.** agentcfg lists an item under **Can't be uploaded** if it contains something that looks like a password or token.
+- **MCP servers.** Secrets in headers, variables, arguments, and URLs move to `~/.config/agentcfg/secrets.env` on this machine. The config repo only gets their names, such as `${LINEAR_TOKEN}`. Add the values to the same file on your other machines, or they skip the server.
+- **Everything else.** agentcfg lists an item under **Can't be uploaded** if it contains something that looks like a password or token. Remove the secret, and start the upload again.
 
-agentcfg recognizes the tokens of common services, but it can't recognize every secret. Read the details before you confirm.
+agentcfg goes by the names of settings and variables, such as `DB_PASS` or `--api-key`, and by the look of the value. It can't recognize every secret, so read the details before you confirm.
+
+If you change the value of a secret, the change isn't uploaded, because each machine has its own `secrets.env`. Set the new value there on each machine, and then run `agentcfg sync`.
 
 ## What isn't uploaded
 
 - State that belongs to one machine, such as the trusted projects and approved tools of Codex.
 - Files that you deleted. The next sync brings them back. To remove something from all machines, delete it in the config repo.
-- Hidden files, and generated folders such as `node_modules`, inside a skill.
+- Generated folders and `.env` files inside a skill, such as `node_modules`. The list of changes shows what is left out.
 
 ## Troubleshooting
 
@@ -102,6 +104,10 @@ Someone changed the same lines in the config repo after the last sync. Nothing w
 **`Couldn't combine ... with .... Upload one of them at a time.`**
 
 Two of the items that you chose change the same line in different ways. This happens when you edit the instructions of two agents differently. Upload the one that you want to keep.
+
+**`Only a secret changed`**
+
+You changed the value of a secret in the config file of an agent. Set the new value under the same name in `~/.config/agentcfg/secrets.env`, and run `agentcfg sync`.
 
 **`Couldn't create the commit`**
 

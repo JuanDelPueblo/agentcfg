@@ -16,7 +16,7 @@ These files support the other commands:
 - `src/preview.rs` describes the changes for a person: the summary that `agentcfg init` shows, and the details that `agentcfg diff` shows. The plan labels each path with its agent and purpose (`Label`), and the preview uses these labels to group the changes.
 - `src/service.rs` installs the systemd timer.
 - `src/doctor.rs` runs the checks of `agentcfg doctor`.
-- `src/upload/` sends local changes to the config repo. `find.rs` collects the changes, `server.rs` translates MCP servers and keeps secrets out, and `mod.rs` asks what to send and makes the commit.
+- `src/upload/` sends local changes to the config repo. `find.rs` collects the changes, `server.rs` translates MCP servers and moves their secrets out, `secret.rs` recognizes secrets, and `mod.rs` asks what to send and makes the commit.
 - `src/update.rs` replaces the program with the newest release. It downloads with `curl`, like `install.sh`, so agentcfg needs no library for HTTPS.
 
 If the newest commit can't be fetched or used, the sync goes on with the last good commit. The command still brings back deleted files, but it reports the error and exits with a failure, so the problem shows up in systemd.
@@ -44,7 +44,11 @@ An upload runs the steps of a sync backwards:
 3. Git commits the edits on top of the last synced commit and moves that commit onto the newest one. If both changed the same lines, the upload stops and nothing is sent.
 4. After the push, a normal sync gives the change to the other agents on the machine.
 
-A secret must never reach the config repo. The secrets of an MCP server move to `secrets.env`, and the repo gets `${NAME}`. Any other text that contains a value from `secrets.env`, or that looks like a token, can't be uploaded. This is checked for each item, and again for every new line right before the confirmation.
+A secret must never reach the config repo. The secrets of an MCP server move to `secrets.env`, and the repo gets `${NAME}`. Any other text that contains a value from `secrets.env`, or that looks like a secret, can't be uploaded. This is checked for each item, and again for every new line right before the confirmation.
+
+The check goes by names first, because no list of token formats is complete. A header of an MCP server counts as a secret unless it is known to be harmless. A name in the repo is never reused for a second value.
+
+The order of the last steps matters. The new secrets are saved before the push, so an interruption can't leave a server in the config repo without its secret on this machine. After the push, agentcfg records the content that it read at the start, so an edit that you make during the upload still counts as a local edit.
 
 ## Design decisions
 
