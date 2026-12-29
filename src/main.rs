@@ -150,9 +150,9 @@ fn init(paths: &Paths, args: Init) -> Result<bool> {
         branch: args.branch,
         profile: args.profile,
         interval: "5min".into(),
-        ssh_key: args.ssh_key.map(&absolute).transpose()?,
+        ssh_key: args.ssh_key.map(absolute).transpose()?,
         require_signed: args.allowed_signers.is_some(),
-        allowed_signers: args.allowed_signers.map(&absolute).transpose()?,
+        allowed_signers: args.allowed_signers.map(absolute).transpose()?,
         harnesses: default_harnesses(),
         homes: Homes::from_env(),
     };
