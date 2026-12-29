@@ -114,6 +114,8 @@ agentcfg never updates itself in the background. To update it:
    Updated agentcfg from 0.1.2 to 0.1.3
    ```
 
+If Nix manages agentcfg, update the flake input instead. See [Use agentcfg with NixOS and Home Manager](nixos.md#update-agentcfg).
+
 The command needs `curl`. It checks the download before it replaces the program, and background sync uses the new version from the next sync on.
 
 agentcfg 0.1.1 and older don't have this command. To update them, run the install command from [Get started](get-started.md) again. If you installed agentcfg with cargo, update it with cargo:

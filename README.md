@@ -25,6 +25,7 @@ Anyone who can push to your config repo can run code on all your machines, so ke
 ## Documentation
 
 - [Get started](docs/get-started.md): set up a desktop or a server, step by step.
+- [Use agentcfg with NixOS and Home Manager](docs/nixos.md): install the program and its timer from a flake.
 - [Edit your config repo](docs/config-repo.md): add instructions, skills, MCP servers, secrets, and hooks.
 - [Upload local changes](docs/upload.md): send an edit, a skill, or an MCP server from one machine to all the others.
 - [Sync only signed commits](docs/signed-commits.md): protect your machines if someone gets into your git account.

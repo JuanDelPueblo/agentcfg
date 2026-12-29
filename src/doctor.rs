@@ -7,7 +7,7 @@ use crate::git::Repo;
 use crate::harness::Plan;
 use crate::preview::{BOLD, GREEN, RED, YELLOW, paint};
 use crate::secrets::Secrets;
-use crate::service::{SERVICE, TIMER, lingering, systemctl};
+use crate::service::{self, SERVICE, TIMER, lingering, systemctl};
 use anstream::println;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -49,7 +49,7 @@ pub fn run(paths: &Paths) -> Result<bool> {
     };
     check_sync(paths, &config, &mut report);
     println!("{}", paint(BOLD, "Background sync"));
-    check_service(&mut report);
+    check_service(paths, &mut report);
     println!("{}", paint(BOLD, "Harnesses"));
     check_harnesses(paths, &config, &mut report)?;
     Ok(!report.failed)
@@ -117,10 +117,13 @@ fn check_sync(paths: &Paths, config: &Config, report: &mut Report) {
     }
 }
 
-fn check_service(report: &mut Report) {
+fn check_service(paths: &Paths, report: &mut Report) {
     match systemctl(&["is-active", TIMER]) {
         Ok(_) => report.ok("Background sync is on."),
-        Err(_) => report.fail("Background sync is off. Run `agentcfg install-service`."),
+        Err(_) => report.fail(format!(
+            "Background sync is off. {}",
+            service::how_to_turn_on(paths)
+        )),
     }
     if let Ok(result) = systemctl(&["show", SERVICE, "--property=Result", "--value"])
         && result != "success"
@@ -131,10 +134,13 @@ fn check_service(report: &mut Report) {
     }
     match lingering() {
         Some(true) => report.ok("Background sync keeps running after you log out."),
-        Some(false) => report.warn(
-            "Background sync stops when you log out. To keep it on, run `sudo loginctl enable-linger \"$(id -un)\"`.",
-        ),
-        None => report.warn("Couldn't check whether background sync keeps running after you log out."),
+        Some(false) => report.warn(format!(
+            "Background sync stops when you log out. To keep it on, {}.",
+            service::how_to_linger()
+        )),
+        None => {
+            report.warn("Couldn't check whether background sync keeps running after you log out.")
+        }
     }
 }
 

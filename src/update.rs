@@ -43,18 +43,23 @@ pub fn run(check: bool) -> Result<bool> {
         println!("agentcfg {current} is the newest version");
     } else if newest < current {
         println!("agentcfg {current} is newer than the newest release, {newest}");
-    } else if check {
-        println!(
-            "agentcfg {newest} is available. You have {current}. Run `agentcfg update` to install it."
-        );
     } else {
         let exe = std::env::current_exe()
             .and_then(fs::canonicalize)
             .context("Couldn't find the file of this program. Install agentcfg again.")?;
-        if installed_by_cargo(&exe) {
-            bail!(
-                "agentcfg {newest} is available, but this copy comes from cargo. To update it, run: cargo install --git {REPO} --force"
+        if let Some(advice) = managed_elsewhere(&exe) {
+            let message = format!("agentcfg {newest} is available. You have {current}. {advice}");
+            if check {
+                println!("{message}");
+                return Ok(true);
+            }
+            bail!("{message}");
+        }
+        if check {
+            println!(
+                "agentcfg {newest} is available. You have {current}. Run `agentcfg update` to install it."
             );
+            return Ok(true);
         }
         // This creates and deletes a file, so that a folder problem shows up before the download.
         Temp::create(&exe, b"")?;
@@ -123,6 +128,19 @@ fn curl(args: &[&str], url: &str, action: &str) -> Result<Vec<u8>> {
         Some(22) => bail!("Couldn't {action}, because GitHub returned an error. Try again later."),
         _ => bail!("Couldn't {action}. Check your connection and try again."),
     }
+}
+
+/// Says how to update a program that this command must not replace.
+fn managed_elsewhere(exe: &Path) -> Option<String> {
+    if crate::service::in_nix_store(exe) {
+        return Some(
+            "Nix manages this copy. Update the agentcfg input of your flake, and then rebuild."
+                .into(),
+        );
+    }
+    installed_by_cargo(exe).then(|| {
+        format!("This copy comes from cargo. To update it, run: cargo install --git {REPO} --force")
+    })
 }
 
 /// Returns whether the program is in `~/.cargo/bin` or in the `target` folder of a build.
@@ -244,6 +262,22 @@ mod tests {
         assert!(!cargo("/home/u/.local/bin/agentcfg"));
         assert!(!cargo("/srv/target/bin/agentcfg"));
         assert!(!cargo("/srv/release/agentcfg"));
+    }
+
+    #[test]
+    fn nix_and_cargo_update_their_own_copies() {
+        let advice = |path| managed_elsewhere(Path::new(path));
+        assert!(
+            advice("/nix/store/abc-agentcfg-0.3.0/bin/agentcfg")
+                .unwrap()
+                .contains("flake")
+        );
+        assert!(
+            advice("/home/u/.cargo/bin/agentcfg")
+                .unwrap()
+                .contains("cargo install")
+        );
+        assert_eq!(advice("/home/u/.local/bin/agentcfg"), None);
     }
 
     #[test]

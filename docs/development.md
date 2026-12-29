@@ -14,7 +14,7 @@ agentcfg is a small Rust program that systemd starts every few minutes. It does 
 These files support the other commands:
 
 - `src/preview.rs` describes the changes for a person: the summary that `agentcfg init` shows, and the details that `agentcfg diff` shows. The plan labels each path with its agent and purpose (`Label`), and the preview uses these labels to group the changes.
-- `src/service.rs` installs the systemd timer.
+- `src/service.rs` installs the systemd timer, unless a Nix config manages it.
 - `src/doctor.rs` runs the checks of `agentcfg doctor`.
 - `src/upload/` sends local changes to the config repo. `find.rs` collects the changes, `server.rs` translates MCP servers and moves their secrets out, `secret.rs` recognizes secrets, and `mod.rs` asks what to send and makes the commit.
 - `src/update.rs` replaces the program with the newest release. It downloads with `curl`, like `install.sh`, so agentcfg needs no library for HTTPS.
@@ -65,6 +65,21 @@ The order of the last steps matters. The new secrets are saved before the push, 
 - **Upload uses your own git login.** The deploy key stays read-only, so background sync can't change the config repo.
 - **Codex hook approval stays with the user.** agentcfg could mark a hook as trusted, but that would switch off a safety check of Codex. `agentcfg doctor` asks Codex which hooks still need approval instead.
 
+## Nix
+
+`flake.nix` offers the package (`nix/package.nix`) and a Home Manager module (`nix/home-manager.nix`). The module writes the same two systemd files as `src/service.rs`, so change both together.
+
+agentcfg recognizes a timer from Nix, because its file is a link into `/nix/store`. It then never writes the systemd files itself. It also never puts a path from the Nix store into a timer of its own, because that path disappears when old versions are deleted.
+
+- **The module doesn't manage the config of the agents.** Files from the Nix store are read-only, but the harnesses save settings into their config files, and `agentcfg upload` depends on local edits.
+- **The test has its own flake in `nix/test`.** It needs Home Manager, and an input of the main flake would end up in the lock file of everyone who uses agentcfg.
+
+To check the module in a virtual machine, run this command. It needs hardware virtualization to finish in reasonable time:
+
+```sh
+nix build ./nix/test#checks.x86_64-linux.default -L
+```
+
 ## Test your changes
 
 Run the linters and the tests. They need Rust, git, `ssh-keygen`, `script`, and `shellcheck`:
@@ -104,7 +119,7 @@ This script also uses a temporary home folder. `tests/systemd.sh` tests the real
 4. Tag the commit with the same version, and push the tag:
 
    ```sh
-   git tag v0.2.0 && git push origin v0.2.0
+   git tag v0.3.0 && git push origin v0.3.0
    ```
 
 CI tests the tag again, builds the program for x86-64 and ARM64, and publishes the release. `install.sh` always downloads the newest release.

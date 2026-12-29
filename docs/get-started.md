@@ -82,6 +82,8 @@ agentcfg runs in the background, where it can't type a passphrase for you. A dep
 
 ## Install agentcfg
 
+If you use NixOS with Home Manager, follow [this guide](nixos.md) instead of the next steps.
+
 1. Run the installer:
 
    ```sh

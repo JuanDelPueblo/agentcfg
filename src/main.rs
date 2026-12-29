@@ -199,12 +199,23 @@ fn init(paths: &Paths, args: Init) -> Result<bool> {
     );
 
     if !args.no_service {
-        service::install(paths, &config).context("Synced, but couldn't turn on background sync")?;
+        let managed = service::managed_by_nix(paths);
+        let start = if managed {
+            service::restart()
+        } else {
+            service::install(paths, &config)
+        };
+        start.context("Synced, but couldn't turn on background sync")?;
         service::run_once().context("Synced, but background sync failed")?;
-        println!("Background sync runs every {}.", config.interval);
+        if managed {
+            println!("Background sync is on. Your Nix config manages it.");
+        } else {
+            println!("Background sync runs every {}.", config.interval);
+        }
         if service::lingering() == Some(false) {
             println!(
-                "To keep it running after you log out, run: sudo loginctl enable-linger \"$(id -un)\""
+                "To keep it running after you log out, {}.",
+                service::how_to_linger()
             );
         }
     }
@@ -378,9 +389,9 @@ fn status(paths: &Paths) -> Result<bool> {
     println!(
         "Background sync  {}",
         if timer.is_ok() {
-            "On"
+            "On".to_string()
         } else {
-            "Off. Run `agentcfg install-service`."
+            format!("Off. {}", service::how_to_turn_on(paths))
         }
     );
     print_warnings(&state.warnings);
